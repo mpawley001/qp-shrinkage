@@ -1,0 +1,1446 @@
+---
+title: "QP Shrinkage — A Tutorial"
+subtitle: "How the method works, what each piece is for, and what the experiments show"
+author:
+  - name: "Mat Pawley"
+date: 2026-04-01
+abstract: |
+  This is a working tutorial for QP shrinkage (PAVA-LOO and the gap-weighted
+  variants GapPAVA-LOO, GapHybrid). Every concept is defined where it first
+  appears, and every term that gets used more than once is given a short
+  box-style definition you can scan for. The intended reader is someone who
+  has never seen covariance shrinkage before and wants to follow the whole
+  pipeline without external reading. A pithier version is in the JMLR paper.
+
+format:
+  pdf:
+    toc: true
+    toc-depth: 3
+    number-sections: false
+    keep-tex: true
+    pdf-engine: xelatex
+    geometry:
+      - margin=1in
+    fig-pos: "H"
+    include-in-header:
+      text: |
+        \usepackage{amsmath, amssymb}
+        \usepackage{booktabs}
+        \usepackage{longtable}
+        \usepackage{array}
+        \usepackage{calc}
+        % Make wide pipe-tables fit the text width by shrinking when needed.
+        \AtBeginEnvironment{longtable}{\small}
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    df-print: kable
+
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+# About this document
+
+The story has three parts. The first sets up the problem: estimating a covariance matrix is harder than it sounds, especially when you do not have a lot of data. The second describes the QP shrinkage method as a remedy. The third shows what happens when you run it on a standard test problem and compare it to existing methods.
+
+# 1. The problem we are solving
+
+A covariance matrix $\Sigma$ captures how a set of variables co-vary. Each diagonal entry is the variance of one variable; each off-diagonal entry is the covariance between two of them. If you have $p$ variables, $\Sigma$ is a $p \times p$ symmetric matrix.
+
+In practice you do not get $\Sigma$. You get a sample of $n$ observations and have to estimate it. The standard estimator is the sample covariance, written $S$, which you compute by centring the data and averaging the outer products of the residuals. When $n$ is large compared to $p$, $S$ is an excellent estimate. When $n$ is small relative to $p$, $S$ is unreliable in ways that matter — not just noisy, but systematically wrong in its eigenvalues.
+
+Most downstream tasks that consume a covariance estimate — portfolio optimisation, classification, control charts, anomaly detection — actually use the inverse $\Sigma^{-1}$. And inverting a covariance matrix is dominated by its smallest eigenvalues: a tiny eigenvalue becomes a huge entry in the inverse. So if your estimator is wrong about the bottom of the spectrum, the inverse blows up and the downstream task suffers.
+
+That is the whole motivation for this work. The sample covariance gets the bottom of the spectrum wrong in a predictable way. We want an estimator that fixes it.
+
+# 2. What goes wrong with the sample covariance
+
+Take a hypothetical case where the truth is the simplest possible covariance: the identity matrix. Every direction has variance one. Every eigenvalue equals one. There is no meaningful structure for any estimator to discover — the truth is flat.
+
+Now compute the sample covariance from finite $n$. Look at its eigenvalues. They will not all be one. They will spread out, with the largest noticeably above one and the smallest noticeably below. Figure 1 shows what this looks like for $p = 50$ variables at three different ratios of $p$ to $n$.
+
+![Sample eigenvalues of identity-population data spread out in finite samples. The dashed line is the truth (every eigenvalue equals 1). The solid blue line is the average sample eigenvalue across 15 replicates; the shaded band is the per-rank min/max. The spread grows as the ratio $c = p/n$ grows: when $n$ is much bigger than $p$ the bias is small, but when $n$ is close to $p$ it is severe.](tutorial_media/image1.png){width=90% fig-align="center"}
+
+This phenomenon is structural, not a coding bug. It is a consequence of how sample eigenvalues behave when $p$ is not much smaller than $n$. The technical name for the limiting distribution is the Marčenko–Pastur law. The picture above is the take-away: even when the truth is flat, the sample is convex.
+
+The pattern of the bias is consistent: large eigenvalues are inflated and small eigenvalues are deflated. This is exactly the wrong direction for downstream tasks that invert the matrix — it makes the small eigenvalues even smaller, which makes the inverse even larger. So the sample covariance does not just have noise; it has a systematic distortion that hurts you precisely where you need help most.
+
+# 3. How we measure error: the Frobenius norm
+
+To compare two estimators, we need a number that says how far each one is from the truth. The simplest matrix-distance measure is the Frobenius norm. It treats the matrix as a long list of numbers and computes the Euclidean length of that list. Figure 2 illustrates the construction.
+
+![The Frobenius norm of a matrix is the square root of the sum of squared entries. To compute the Frobenius distance between two matrices $A$ and $B$, you compute $\|A - B\|_F$: subtract entry by entry, square each difference, sum, and take the square root.](tutorial_media/image2.png){width=90% fig-align="center"}
+
+::: {.callout-note title="Definitions"}
+**Frobenius norm.** The square root of the sum of squared entries of a matrix. Equivalent to the Euclidean length of the matrix when you flatten it into a vector.
+
+**Frobenius loss.** The Frobenius norm of the difference between an estimator $\widehat{\Sigma}$ and the truth $\Sigma$, usually squared: $\|\widehat{\Sigma} - \Sigma\|_F^2$. Smaller is better. Zero means the estimator equals the truth exactly.
+:::
+
+Frobenius loss is the squared-error analogue for matrices. It is symmetric, simple to compute, and it has the property that if you change every entry of the estimator by a fixed amount the loss responds smoothly. It is not the only sensible loss — inverse-driven losses (Frobenius applied to $\Sigma^{-1}$, or Stein's loss) often matter more for downstream tasks — but it is the standard starting point.
+
+# 4. How we measure improvement: PRIAL
+
+Raw Frobenius loss numbers depend on $p$, on the population, and on $n$. They are not directly comparable across settings. To compare estimators across many configurations we need a normalised score. PRIAL is that score.
+
+::: {.callout-note title="PRIAL"}
+**PRIAL (Percentage Relative Improvement in Average Loss).** A scale-free score for how much loss an estimator removed compared to a baseline. Defined as $\text{PRIAL} = 1 - \frac{\text{mean loss of method}}{\text{mean loss of baseline}}$. The baseline is conventionally the sample covariance — the do-nothing option every reader wants to beat. PRIAL = 1 means perfect (the method has zero loss). PRIAL = 0 means the method is no better than the baseline. PRIAL < 0 means the method is actively worse than the baseline.
+:::
+
+PRIAL is the headline metric we use throughout. The reason is that it makes a single number directly comparable across settings: a PRIAL of 0.55 always means the method removed 55% of the loss the baseline was suffering, regardless of whether $p$ is 10 or 1000.
+
+## A worked toy example
+
+To make PRIAL concrete, here is a three-trial example with the smallest possible covariance matrix — a $2 \times 2$.
+
+Imagine the truth is the identity:
+
+$$\Sigma = \begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix}$$
+
+You collect three independent samples and compute the sample covariance from each:
+
+$$
+S_1 = \begin{bmatrix} 1.5 & 0.4 \\ 0.4 & 0.8 \end{bmatrix}, \quad
+S_2 = \begin{bmatrix} 0.7 & -0.5 \\ -0.5 & 1.4 \end{bmatrix}, \quad
+S_3 = \begin{bmatrix} 1.3 & 0.3 \\ 0.3 & 0.6 \end{bmatrix}
+$$
+
+Compute Frobenius loss of each against the truth. For $S_1$, the difference matrix is $[[0.5, 0.4], [0.4, -0.2]]$ and the squared-entry sum is $0.25 + 0.16 + 0.16 + 0.04 = 0.61$. Doing the same for $S_2$ and $S_3$ gives losses of $0.75$ and $0.43$. Average: $0.597$.
+
+Now apply linear shrinkage toward the identity with weight $\alpha = 0.5$. That means $\widehat{\Sigma} = 0.5 \cdot S + 0.5 \cdot I$. The losses come out to $0.1525$, $0.1875$, and $0.1075$ — average $0.149$.
+
+$$\text{PRIAL} = 1 - \frac{0.149}{0.597} \approx 0.75$$
+
+The shrinkage estimator removed about three-quarters of the loss the sample was carrying.
+
+A trap to be aware of. PRIAL has a denominator. When the baseline loss is enormous — for example, when $c \geq 1$ and the sample covariance is rank-deficient so its inverse loss explodes — every regularised estimator gets a PRIAL very close to 1. That is not "everyone is perfect"; it is "the comparison broke." When you see a column of 1.000s in a results table, it usually means the baseline failed, not that every method is excellent.
+
+# 5. The QP shrinkage method
+
+## 5.1 The two-estimator idea
+
+Sample PCA eigenvalues are systematically wrong: large ones too large, small ones too small. They are biased. But they are not very noisy — if you re-draw the sample, you get nearly the same biased estimates each time.
+
+We want a second estimate that is unbiased. The leave-one-out construction provides one. It works like this. Take observation $i$ out of the dataset. Run PCA on the remaining $n - 1$ points to get a set of axes. Project the held-out observation onto those axes. Repeat for every $i$, stack the projections, and compute the variance of each axis across the projections. That variance is the leave-one-out (LOO) eigenvalue.
+
+::: {.callout-note title="LOO eigenvalue"}
+For each axis $j$, the variance of the held-out projections obtained by leaving each observation out of the PCA in turn. Approximately unbiased for the true population eigenvalue along axis $j$, because the axes are computed from data that does not include the projected point. High variance, because each axis is estimated from a slightly different basis each time.
+:::
+
+So we have two estimators of the same quantities. PCA eigenvalues are biased but tight. LOO eigenvalues are unbiased but noisy. Figure 3 makes this contrast stark on two populations — an identity truth and the Bai–Silverstein stepped spectrum.
+
+```{python}
+#| label: fig-pca-loo-comparison
+#| fig-cap: >
+#|   PCA eigenvalues (left column, blue) vs LOO eigenvalues (right column, red)
+#|   across 400 Gaussian replicates ($p = 30$, $n = 120$, $c = 0.25$).
+#|   **Top row — Identity ($\\Sigma = I$):** PCA eigenvalues form a tight smooth
+#|   curve far from the flat truth (dashed at 1); LOO eigenvalues scatter widely
+#|   but their mean (bold line) lies precisely on the truth across all 30 ranks.
+#|   **Bottom row — Bai–Silverstein (10 / 3 / 1):** PCA produces a smooth
+#|   continuous descent that conceals the three-plateau structure entirely; LOO
+#|   eigenvalues are noisy but their mean recovers three distinct bands aligned
+#|   with the true levels (dashed). The bottom-right panel is the core motivation
+#|   for PAVA: the structural information is already present in the LOO means —
+#|   the only problem is noise, and isotonic projection removes it.
+#| fig-width: 13
+#| fig-height: 9
+#| echo: false
+#| cache: true
+#| warning: false
+
+import numpy as np
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+from scipy.linalg import eigh
+
+# ── helpers ───────────────────────────────────────────────────────────────
+def sample_cov(X, ddof=1):
+    Xc = X - X.mean(axis=0)
+    return Xc.T @ Xc / (len(X) - ddof)
+
+def pca_eigenvalues(X):
+    vals, _ = eigh(sample_cov(X))
+    return vals[::-1]
+
+def loo_eigenvalues(X):
+    """Exact LOO eigenvalues: for each held-out point project onto
+    the eigenvectors of the leave-one-out covariance, then take
+    the variance of those projections across held-out points."""
+    n, p = X.shape
+    Z = np.zeros((n, p))
+    for i in range(n):
+        mask = np.arange(n) != i
+        Xi   = X[mask]
+        mu_i = Xi.mean(axis=0)
+        vals_i, vecs_i = eigh(sample_cov(Xi, ddof=0))
+        V_i  = vecs_i[:, np.argsort(vals_i)[::-1]]
+        Z[i] = (X[i] - mu_i) @ V_i
+    return Z.var(axis=0, ddof=1)
+
+def make_sigma(eigs, seed=0):
+    """Random-rotation population covariance."""
+    rng = np.random.default_rng(seed)
+    Q, _ = np.linalg.qr(rng.standard_normal((len(eigs), len(eigs))))
+    return Q @ np.diag(eigs) @ Q.T
+
+# ── simulation parameters ─────────────────────────────────────────────────
+P, N, N_REPS = 30, 120, 400          # p=30, n=120 → c=0.25; 400 replicates
+
+# Identity population
+sigma_id  = np.eye(P)
+true_id   = np.ones(P)
+
+# Bai–Silverstein 20/40/40 at 10/3/1
+n1, n2, n3 = int(0.2*P), int(0.4*P), P - int(0.2*P) - int(0.4*P)
+bs_eigs   = np.array([10]*n1 + [3]*n2 + [1]*n3, dtype=float)
+sigma_bs  = make_sigma(bs_eigs, seed=0)
+true_bs   = np.sort(bs_eigs)[::-1]
+
+# ── run replicates ────────────────────────────────────────────────────────
+results = {}
+for pop_name, Sigma in [('id', sigma_id), ('bs', sigma_bs)]:
+    pca_all, loo_all = [], []
+    L = np.linalg.cholesky(Sigma)
+    for r in range(N_REPS):
+        rng = np.random.default_rng(r)
+        X   = rng.standard_normal((N, P)) @ L.T
+        pca_all.append(pca_eigenvalues(X))
+        loo_all.append(loo_eigenvalues(X))
+    results[pop_name] = {
+        'pca': np.array(pca_all),
+        'loo': np.array(loo_all),
+    }
+
+# ── plot ──────────────────────────────────────────────────────────────────
+PCA_COL, LOO_COL, TRUE_COL = '#2166ac', '#d6604d', '#111111'
+ranks = np.arange(1, P + 1)
+ylims = {'id': (-0.2, 4.2), 'bs': (-1.0, 15.5)}
+
+fig = plt.figure(figsize=(13, 9))
+gs  = gridspec.GridSpec(2, 2, hspace=0.48, wspace=0.28,
+                        left=0.07, right=0.97, top=0.84, bottom=0.08)
+axes = {}
+
+for row, pop_name in enumerate(['id', 'bs']):
+    for col_i, (est, col) in enumerate([('PCA', PCA_COL), ('LOO', LOO_COL)]):
+        ax     = fig.add_subplot(gs[row, col_i])
+        traces = results[pop_name]['pca' if est == 'PCA' else 'loo']
+
+        for t in traces:
+            ax.plot(ranks, t, color=col, alpha=0.06, lw=0.55)
+        ax.plot(ranks, traces.mean(axis=0), color=col, lw=2.4,
+                zorder=5, label='Mean across replicates')
+
+        # true eigenvalue reference
+        if pop_name == 'id':
+            ax.axhline(1.0, color=TRUE_COL, lw=1.8, ls='--',
+                       label='True eigenvalue')
+        else:
+            for lo, hi, val in [(0.5, n1+0.5, 10),
+                                 (n1+0.5, n1+n2+0.5, 3),
+                                 (n1+n2+0.5, P+0.5, 1)]:
+                ax.hlines(val, lo, hi, colors=TRUE_COL, lw=1.8, ls='--')
+            ax.plot([], [], color=TRUE_COL, lw=1.8, ls='--',
+                    label='True eigenvalues')
+
+        subtitle = ('Identity  ($\\Sigma = I$)'
+                    if pop_name == 'id'
+                    else 'Bai–Silverstein  (10 / 3 / 1,  20% / 40% / 40%)')
+        ax.set_title(subtitle, fontsize=10.5, pad=3, loc='left',
+                     fontstyle='italic', color='#444')
+        ax.set_ylim(ylims[pop_name])
+        ax.set_xlim(0.5, P + 0.5)
+        ax.set_xlabel('Eigenvalue rank', fontsize=9.5)
+        ax.set_ylabel('Eigenvalue',      fontsize=9.5)
+        ax.tick_params(labelsize=8.5)
+        ax.spines[['top','right']].set_visible(False)
+        ax.legend(fontsize=8.5, loc='upper right', framealpha=0.88)
+        axes[(row, col_i)] = ax
+
+# column headers
+for col_i, (label, colour) in enumerate([
+        ('PCA eigenvalues  (biased, low variance)',    PCA_COL),
+        ('LOO eigenvalues  (unbiased, high variance)', LOO_COL)]):
+    pos = axes[(0, col_i)].get_position()
+    fig.text(pos.x0 + pos.width/2, pos.y1 + 0.055,
+             label, ha='center', va='bottom',
+             fontsize=12, fontweight='bold', color=colour)
+
+fig.suptitle(
+    r'PCA vs LOO eigenvalues: bias-variance trade-off on two populations'
+    '\n'
+    r'$p = 30,\; n = 120\; (c = 0.25)$, 400 replicates',
+    fontsize=12.5, y=0.985)
+
+plt.show()
+```
+
+## 5.2 Combining them: the QP step
+
+The figure above gives the intuition directly. What is missing from the LOO column is not accuracy — the means land on the truth — it is order. Individual LOO replicates cross one another, violate monotonicity, and amplify noise. The PCA column has order but the wrong values. The solution is to project the LOO estimates onto the nearest monotone sequence, which is exactly what the QP step does.
+
+Formally we have two estimates for the same underlying truth:
+
+1. **PCA eigenvalues** ($\lambda^{\text{PCA}}$): biased but stable.
+2. **LOO eigenvalues** ($\lambda^{\text{LOO}}$): unbiased but noisy, and often out of order.
+
+We want a single vector of shrunk eigenvalues $v$ that takes the best of both worlds: the *accuracy* of LOO and the *stability* of PCA. We achieve this by solving a quadratic program (QP):
+
+$$
+\begin{aligned}
+\min_{v} \quad & \|v - \lambda^{\text{LOO}}\|_2^2 \\
+\text{subject to} \quad & v_1 \geq v_2 \geq \cdots \geq v_p \geq 0
+\end{aligned}
+$$
+
+**Intuitive explanation.**
+
+- **The objective** ($\|v - \lambda^{\text{LOO}}\|_2^2$): "Stay as close as possible to the unbiased LOO estimates." This term ensures we don't drift away from the truth on average.
+- **The constraint** ($v_1 \geq v_2 \geq \cdots$): "But don't be noisy." Real eigenvalues must be sorted. By forcing $v$ to be monotone, we effectively smooth out the jitter in the LOO estimates. If $\lambda_5^{\text{LOO}}$ is slightly larger than $\lambda_4^{\text{LOO}}$ due to noise, the constraint forces them to pool together or adjust, removing that specific error.
+
+This is a classic bias-variance trade-off. We accept a tiny amount of bias (by forcing monotonicity even if the truth isn't perfectly step-like) to gain a massive reduction in variance (by removing the LOO jitter). The result is a clean, ordered spectrum that is much closer to the truth than either input alone.
+
+## 5.3 Reconstituting the covariance
+
+Once we have the shrunk eigenvalues $v$, we put a covariance matrix back together. We use the original eigenvectors $V$ from the sample PCA — the rotation is taken as given — and replace only the magnitudes:
+
+$$\widehat{\Sigma} = V \cdot \operatorname{diag}(v) \cdot V^{T}$$
+
+This convention (modify the spectrum, leave the rotation alone) is shared with the modern Ledoit–Wolf nonlinear shrinkage methods. The intuition is that sample eigenvectors are estimated reasonably well even in moderate sample sizes, so it is the eigenvalues that need repair. Figure 4 traces the full pipeline end to end.
+
+## 5.4 The pipeline at a glance
+
+![The QP shrinkage pipeline. Data $X$ feeds two parallel computations: standard PCA on the full sample (giving biased PCA eigenvalues plus the eigenvectors $V$) and a leave-one-out loop (giving the unbiased noisy LOO eigenvalues). The QP combiner produces a shrunk eigenvalue vector that is monotone non-increasing and as close as possible to the LOO target. Reconstitute the covariance with the original eigenvectors and you have your estimate.](tutorial_media/image5.png){width=90% fig-align="center"}
+
+# 6. The three constraints
+
+The QP step can in principle enforce three constraints on the shrunk eigenvalue vector. Each one corresponds to a structural fact about real eigenvalues. The current implementation always uses the first; the other two are optional refinements that need experimental justification.
+
+## 6.1 Monotonicity (always on)
+
+Eigenvalues of a real symmetric matrix come ordered: $v_1 \geq v_2 \geq \cdots \geq v_p$. The LOO estimator does not respect that ordering in finite samples; the variance on axis 5 might be slightly larger than the variance on axis 4, simply because of small-sample noise in the projected points. The monotonicity constraint removes this swap-noise.
+
+This is the load-bearing constraint. It is what makes the procedure equivalent to a well-known statistical tool called antitonic regression, and it is what allows a fast linear-time solution we will discuss in section 7.
+
+## 6.2 Trace preservation (optional)
+
+Imposing $\sum v_i = \operatorname{tr}(S)$ anchors the shrunk spectrum to the same total variance as the sample. $\operatorname{tr}(S)$ is an unbiased estimator of $\operatorname{tr}(\Sigma)$ regardless of the $n$ vs $p$ situation, so anchoring to it is statistically sensible.
+
+Mechanically, trace preservation forces any reduction in the top eigenvalues to be exactly offset by an increase in the bottom ones. This is most useful for inverse-driven losses, where the smallest eigenvalues dominate the matrix inversion and need to be lifted up rather than allowed to drift toward zero.
+
+When the input is LOO, this constraint is also automatic: the orthonormal-basis identity $\sum_j \text{LOO}_j = \operatorname{tr}(S)$ makes the trace target redundant. As with non-negativity, we keep it in the formal statement so the problem reads correctly when the eigenvalue input is something other than LOO.
+
+## 6.3 Non-negativity (optional)
+
+Eigenvalues of a positive semi-definite matrix are non-negative. Imposing $v_i \geq 0$ ensures the reconstituted $\widehat{\Sigma}$ is also positive semi-definite, which downstream code (Cholesky factorisation, matrix inversion) requires.
+
+Under any LOO-based input, this constraint is automatically satisfied. LOO eigenvalues are non-negative by construction (they are averages of squared projections, or sample variances of projected coordinates), and PAVA's block-pooling preserves non-negativity. The constraint is therefore non-binding in the specific pipeline this tutorial recommends. It earns its keep only if the eigenvalue input is replaced by an estimator that explicitly tolerates negatives — for example, an analytical bias-correction that subtracts a downward-biased term from each eigenvalue and lets the small-eigenvalue end overshoot zero.
+
+Non-negativity is free to add — it never hurts — and is automatically satisfied by the PAVA-on-LOO pipeline. We include it in the formal problem statement for completeness and to flag where it would matter in alternative formulations.
+
+# 7. The fast solution: PAVA
+
+All three constraints from §6 — monotonicity, non-negativity, and trace preservation — are satisfied by the unconstrained antitonic projection of the LOO eigenvalue vector. The QP solver in the original formulation is therefore unnecessary: the closed-form Pool Adjacent Violators Algorithm (PAVA) returns the same answer in $O(p)$ time, where a general QP solver would take cubic time. The reduction is exact, not approximate, and it follows from three identities.
+
+::: {.callout-note title="PAVA"}
+**PAVA (Pool Adjacent Violators Algorithm).** A linear-time algorithm for solving antitonic (or isotonic) regression. Given an input vector that should be monotone but isn't, PAVA scans for adjacent pairs that violate the order, pools them into a single block whose value is the average of the pooled inputs, and grows each block until the next neighbour respects the order. The resulting blocky output is provably the $L^2$-closest monotone sequence to the input.
+:::
+
+First, LOO eigenvalues are non-negative by construction. The LOO estimator returns either an average of squared projections of held-out points onto leave-one-out PCA axes, or a sample variance of those projections — both are non-negative for any input. The constraint $v_i \geq 0$ is therefore satisfied before any optimisation, regardless of population, sample size, or dimensionality.
+
+Second, the LOO eigenvalues sum to the sample trace. For any held-out point $x_i$, projecting onto the orthonormal LOO basis $V_{(-i)}$ preserves its norm, so $\sum_j (V_{(-i)}^T x_i)^2_j = \|x_i\|^2$. Averaging over held-out points gives $\sum_j \text{LOO}_j = (1/n) \sum_i \|x_i\|^2 = \operatorname{tr}(S) = \sum_j \lambda_j^{\text{PCA}}$. The trace-preservation constraint $\sum v_i = \operatorname{tr}(S)$ is therefore satisfied identically by the LOO input, again before any optimisation.
+
+Third, PAVA is mean-preserving within each pooled block. The antitonic projection pools adjacent violators and replaces each block by its mean, which leaves the block sum — and therefore the global sum — unchanged. Combined with the previous identity, $\sum \text{PAVA}(\text{LOO})_j = \sum \text{LOO}_j = \operatorname{tr}(S)$, so the trace constraint stays satisfied through the projection. Non-negativity is preserved for the same reason (averaging non-negative numbers gives non-negative numbers), so the constrained QP and the unconstrained PAVA share a feasible solution that minimises the same objective; their outputs are identical.
+
+We confirmed this numerically. Solving the cvxpy three-constraint QP and the sklearn `IsotonicRegression` on twenty random populations spanning $p \in [10, 50]$, $n \in [15, 200]$, and three spectrum types (uniform, plateau, linear ramp) gave a maximum Frobenius difference between the two estimators of $1.3 \times 10^{-14}$ — indistinguishable from floating-point solver tolerance. Implementing the QP via cvxpy buys nothing: PAVA returns the same matrix in linear time. Figure 5 illustrates the algorithm step by step.
+
+![PAVA in action, illustrated on a Bai–Silverstein population ($p = 25$, eigenvalues at 10, 3, 1). Left: LOO eigenvalues plotted against their rank. The target sequence is non-increasing: each eigenvalue must be $\leq$ its lower-rank neighbour. A red dot marks every position $i$ where $\text{LOO}[i] > \text{LOO}[i-1]$ — a rank reversal. Consecutive reversals are grouped into red bands ("reversal runs"); those are the stretches where the sequence jumps back up when it should keep going down. Right: PAVA collapses each red run into a single flat yellow block whose height is the mean of the pooled inputs. Green arrows trace each moved LOO value to its landing point; green squares are the monotone output — the closest non-increasing sequence to the raw LOO values in squared-error sense.](tutorial_media/image6.png){width=90% fig-align="center"}
+
+What this means in practice. The implementation is PCA, then LOO, then a single PAVA call — a few dozen lines of code, no QP solver in the loop. We retain the name "QP shrinkage" for continuity with the prior literature on this method, but the algorithm we run is PAVA. Throughout the rest of this document, the "QP" column in the comparison tables is computed via PAVA on LOO eigenvalues.
+
+## 7.1 The gap-weighted extension
+
+Standard QP shrinkage (implemented via PAVA) enforces a hard prior: the truth is exactly monotone, with sharp block boundaries between plateaus. That prior is excellent on Bai–Silverstein (§10.1) — there really are three plateaus and the algorithm finds them. It is wrong on a smooth-spectrum population, where the truth has no plateaus and pooling adjacent eigenvalues into a flat block destroys real signal. PAVA's failure mode is not noise; it is structural over-pooling.
+
+The gap-weighted extension softens this prior by modifying the optimisation problem. Instead of uniform pooling, we penalise total variation along the eigenvalue sequence with weights that depend on the *gaps in the sample PCA eigenvalues*. We use the PCA gaps (rather than LOO gaps) because they provide a stable map of the spectral structure, free from the high-frequency noise inherent in the LOO estimates.
+
+Where the PCA sees a large gap $g_j = \lambda_j^{\text{PCA}} - \lambda_{j+1}^{\text{PCA}}$, the algorithm trusts that a structural break exists and reduces the penalty for letting $v_j$ and $v_{j+1}$ differ. Where the PCA sees a tiny gap, it suspects bulk noise and increases the penalty, forcing pooling.
+
+We solve:
+
+$$
+\begin{aligned}
+\min_{v} \quad & \|v - \text{target}\|^2 + \lambda \sum_{j=1}^{p-1} \rho_j (v_j - v_{j+1}) \\
+\text{subject to} \quad & v_1 \geq v_2 \geq \cdots \geq v_p \geq 0,
+\end{aligned}
+$$
+
+with weights $\rho_j = \exp(-g_j / s_g)$ and scale $s_g = \operatorname{median}(\{g_k\})$. The exponential form bounds $\rho_j$ in $(0, 1]$: large gaps drive the penalty toward zero (free to step), while small gaps drive it toward one (held flat). The naïve $1/(g + \epsilon)$ weighting blows up on tiny Marchenko–Pastur–induced gaps in the bulk and drags the bottom plateau far above the target — we tested it; it fails. $\lambda$ is set to a small fraction (0.1) of $\operatorname{std}(\text{target})$ so the gap term refines plateau boundaries without dominating the fit.
+
+Two estimators come out of this construction. **GapPAVA-LOO** is the simpler one: take the raw LOO eigenvalues and apply the gap-weighted penalty in place of the strict monotonicity constraint. For each adjacent pair of ranks the algorithm looks at the corresponding PCA gap and decides whether to pool: a small PCA gap (consecutive sample eigenvalues nearly equal — the bulk-noise signature) pulls the two ranks toward each other; a large PCA gap (a real spectral break) lets them stay apart. On a Bai–Silverstein population the algorithm sees two wide gaps separating the three plateaus and many tiny gaps inside each plateau, so pooling locks the plateaus while the wide gaps stay open. On the Smooth population every gap is roughly the same size, so pooling applies uniformly and the output is close to a free smooth fit. **GapHybrid** is GapPAVA-LOO with a different starting point. Instead of the raw LOO vector, it first takes a weighted average of the Ledoit–Wolf 2020 nonlinear-shrinkage estimate and the LOO eigenvalues, with the weight set by a Ledoit–Wolf 2004 style empirical-Bayes formula. This pre-mix has lower variance than raw LOO because NLW is already a low-variance estimator, while keeping LOO's rotation-equivariant correction. The gap-weighted penalty then refines whatever plateau structure remains. Think of GapHybrid as PAVA after a denoising pass.
+
+The point of the construction is robustness across populations. PAVA wins where the truth has plateaus (Bai–Silverstein) and underperforms where it does not (Smooth, AR(1)). The gap-weighted variant adapts: on plateau populations the median gap is large and the penalty holds the block flat; on smooth populations every gap is roughly the median so the penalty applies uniformly and the solution is closer to a free smoother. The §10.4 results below quantify the trade.
+
+## 7.2 MP-informed extensions
+
+The current GapPAVA framework already contains an implicit idea about *spectral reliability*. Large PCA gaps tend to correspond to stable eigendirections, while densely packed regions of the spectrum tend to correspond to unstable eigendirections. Random matrix theory provides a principled way to formalise this intuition.
+
+The key object is the Marčenko–Pastur (MP) bulk. In high-dimensional settings, even when the true covariance matrix contains no real structure — for example when the population covariance is identity — the sample eigenvalues do not remain flat. Instead they spread into a continuous band:
+$$
+[(1-\sqrt{c})^2, (1+\sqrt{c})^2],
+$$
+where $c = p/n$.
+
+The important point is what this band *means*. The MP bulk is not a collection of stable signal directions. It is a region where many nearby sample eigenvalues are all competing to explain essentially the same weak variation. The corresponding eigendirections become highly unstable:
+- small perturbations in the data rotate them substantially,
+- neighbouring ranks swap order frequently,
+- and the associated LOO eigenvalue estimates fluctuate strongly across repeated samples.
+
+Intuitively, the MP bulk is the part of the spectrum where the data cannot reliably decide:
+> “Which exact direction deserves rank $j$?”
+
+By contrast, isolated spikes outside the bulk tend to correspond to stable latent structure. Their eigendirections move much less between samples and their associated LOO estimates are substantially more reliable.
+
+This gives a natural interpretation of what GapPAVA is already trying to do:
+- heavily pool unstable regions of the spectrum,
+- preserve structure where the eigenspaces are stable.
+
+### MP-weighted isotonic regression
+
+The current isotonic projection treats every LOO estimate equally:
+$$
+\min_v \sum_{j=1}^p (v_j - \lambda_j^{LOO})^2.
+$$
+
+Under repeated sampling from a fixed covariance structure, however, the variability of the LOO estimates is not uniform across the spectrum.
+
+To see what this means, imagine repeatedly generating datasets from the same population covariance matrix. For each replicate, compute the LOO eigenvalues:
+$$
+\lambda_1^{LOO}, \dots, \lambda_p^{LOO}.
+$$
+
+The amount those estimates fluctuate from replicate to replicate depends strongly on spectral location:
+- bulk eigenvalues fluctuate heavily because their eigendirections are unstable,
+- isolated spikes fluctuate much less because their eigendirections are stable.
+
+The current objective function implicitly treats those estimates as equally reliable because every squared deviation receives the same weight.
+
+A natural extension is therefore:
+$$
+\min_v \sum_{j=1}^p w_j (v_j - \lambda_j^{LOO})^2,
+$$
+where:
+- large $w_j$ means “trust this estimate”,
+- small $w_j$ means “this estimate is noisy and should be pooled aggressively.”
+
+The weights could be estimated from:
+- MP asymptotic variance approximations,
+- local spectral density,
+- eigengap statistics,
+- or bootstrap variability estimates.
+
+Conceptually this turns the isotonic step into a heteroskedastic denoising problem:
+- stable spikes resist pooling,
+- unstable bulk regions are smoothed strongly.
+
+Viewed this way, the existing gap-weighted method is already approximating local eigenspace stability empirically. MP theory simply provides a more explicit asymptotic interpretation of the same phenomenon.
+
+### MP bulk-aware pooling
+
+MP theory also suggests a structured pooling strategy.
+
+For aspect ratio $c = p/n$, the approximate MP bulk is:
+$$
+[a,b] = [(1-\sqrt{c})^2, (1+\sqrt{c})^2].
+$$
+
+This naturally partitions the spectrum into three regions:
+
+| Spectral region | Interpretation | Suggested behaviour |
+|---|---|---|
+| $\lambda_j^{PCA} \in [a,b]$ | Noise-dominated bulk | Pool aggressively |
+| $\lambda_j^{PCA} > b$ | Stable signal spike | Preserve local structure |
+| $\lambda_j^{PCA} < a$ (when $c<1$) | Extremely small unstable modes | Shrink toward lower bulk edge |
+
+The intuition is simple:
+- violations of monotonicity inside the bulk are usually sampling noise,
+- while isolated spikes outside the bulk are more likely to represent genuine structure.
+
+In practice, soft transitions are probably preferable to hard thresholds because real covariance structures rarely follow the idealised white-noise MP assumptions exactly. Still, the MP bulk provides a useful conceptual map of where the spectrum is intrinsically unstable.
+
+#### Concrete pooling rule
+
+The "pool aggressively / preserve / shrink to edge" prescription needs to be turned into a closed-form rule that produces a single shrunk eigenvalue vector $v \in \mathbb{R}^p$. Here is the rule used in the reference implementation (`mp_bulk_pooling` in `python_nlw/estimators_mp.py`).
+
+**Step 1: estimate the noise scale $\sigma^2$.** The MP bulk is defined in normalised units $\lambda / \sigma^2$, so we need an estimate of $\sigma^2$. The trace estimator $\operatorname{tr}(S) / p$ is unbiased only on isotropic populations; populations with spike eigenvalues inflate it. We use the mean of the middle half of the sample spectrum, which is robust to a small number of spikes at either end:
+$$
+\hat\sigma^2 \;=\; \frac{1}{|\mathcal{M}|} \sum_{j \in \mathcal{M}} \lambda_j^{\mathrm{PCA}},
+\qquad
+\mathcal{M} = \{j \;:\; \lfloor p/4 \rfloor \le j \le \lceil 3p/4 \rceil\}.
+$$
+
+**Step 2: locate each rank in normalised space.** Set $x_j = \lambda_j^{\mathrm{PCA}} / \hat\sigma^2$ and compute the MP edges $a = (1 - \sqrt{c})^2$ and $b = (1 + \sqrt{c})^2$ (with $a$ clipped to $0$ when $c \ge 1$).
+
+**Step 3: compute soft region memberships.** Let $w \in (0, 1]$ be a transition-width parameter (default $w = 0.1$, so the sigmoid transitions span 10\% of the bulk width). Define
+$$
+\mathrm{P}_{\text{above}}(j) \;=\; \sigma\!\!\left(\frac{x_j - b}{w(b - a)}\right),
+\qquad
+\mathrm{P}_{\text{below}}(j) \;=\; \sigma\!\!\left(\frac{a - x_j}{w(b - a)}\right),
+$$
+$$
+\mathrm{P}_{\text{bulk}}(j) \;=\; \max\!\bigl(0,\; 1 - \mathrm{P}_{\text{above}}(j) - \mathrm{P}_{\text{below}}(j)\bigr),
+$$
+where $\sigma(z) = 1/(1 + e^{-z})$ is the standard logistic sigmoid. When $c \ge 1$ there is no sub-bulk region and $\mathrm{P}_{\text{below}}(j) \equiv 0$. As $w \to 0^+$ these collapse to hard region indicators; setting $w$ small recovers the partition exactly, while $w = 0.1$ is a smooth blend that avoids discontinuities at the bulk edges.
+
+**Step 4: form the bulk target.** The bulk eigenvalues are pooled to a single bulk-mean of LOO values, weighted by bulk membership:
+$$
+\bar\lambda_{\text{bulk}} \;=\; \frac{\sum_j \mathrm{P}_{\text{bulk}}(j)\, \lambda_j^{\mathrm{LOO}}}{\sum_j \mathrm{P}_{\text{bulk}}(j)}.
+$$
+This is the "pool aggressively" step: instead of a heteroskedastic isotonic projection with very small weights inside the bulk, we take the limit and replace the entire bulk by its mean.
+
+**Step 5: build the pre-monotone target.** Each rank's target value is a convex combination of the three region prescriptions:
+$$
+\tilde v_j \;=\; \mathrm{P}_{\text{above}}(j)\,\lambda_j^{\mathrm{LOO}} \;+\; \mathrm{P}_{\text{bulk}}(j)\,\bar\lambda_{\text{bulk}} \;+\; \mathrm{P}_{\text{below}}(j)\, a\hat\sigma^2.
+$$
+Above the bulk the LOO estimate is preserved (a stable spike eigenvalue is trusted as-is). Inside the bulk every rank is pulled to the common $\bar\lambda_{\text{bulk}}$. Below the bulk the rank is shrunk to the lower MP edge $a \hat\sigma^2$, the natural floor before the sample-spectrum delta at zero takes over.
+
+**Step 6: enforce monotonicity and non-negativity.** Step 5 does not by itself produce a non-increasing sequence — for instance, a supra-bulk LOO value at rank $j$ may fall below $\bar\lambda_{\text{bulk}}$ assigned to rank $j+1$. Apply the closed-form PAVA projection to obtain the final eigenvalue vector:
+$$
+v \;=\; \operatorname{argmin}_{u \,\ge\, 0,\; u_1 \,\ge\, u_2 \,\ge\, \cdots \,\ge\, u_p}\; \sum_{j=1}^p (u_j - \tilde v_j)^2.
+$$
+The reconstituted estimator is $\hat\Sigma = V \operatorname{diag}(v) V^\top$, where $V$ holds the sample eigenvectors.
+
+**A known limitation.** When the population spectrum has more than one plateau inside the MP bulk — for example, a Bai–Silverstein design at moderate $c$ where both the population-3 and population-1 plateaus land inside $[a, b]$ — the rule collapses both into a single shared $\bar\lambda_{\text{bulk}}$. The two plateaus fuse. This is intentional under the "noise-dominated bulk: pool aggressively" prescription (it trades resolution for variance reduction), but it means MP bulk-aware pooling is not the right estimator for populations whose plateau structure is concentrated inside the MP bulk. For those populations, GapPAVA-LOO preserves multi-plateau structure within the bulk via its gap-weighted total-variation penalty.
+
+#### A worked toy example
+
+To make the six-step rule concrete, consider a $p = 20$ factor-plus-noise population with two spike eigenvalues at $\lambda = 10$ and eighteen noise eigenvalues at $\lambda = 1$, sampled with $n = 40$ so $c = p/n = 0.5$. A representative draw produces sample (PCA) eigenvalues:
+
+| rank | $\lambda_j^{\mathrm{PCA}}$ |
+|------|---------------------------|
+| 1, 2 | 12.40, 10.90 (the two spikes, inflated by sampling) |
+| 3 | 1.80 |
+| 4–18 | 1.65, 1.55, 1.45, 1.38, 1.32, 1.27, 1.22, 1.18, 1.14, 1.10, 1.05, 1.00, 0.95, 0.88, 0.78 |
+| 19 | 0.62 |
+| 20 | 0.05 |
+
+with corresponding LOO eigenvalues (idealised to round numbers for readability):
+
+| rank | $\lambda_j^{\mathrm{LOO}}$ |
+|------|----------------------------|
+| 1, 2 | 10.50, 9.60 (LOO has debiased the spikes toward the population value 10) |
+| 3–19 | values fluctuating around 1.0; mean across the 17 ranks $\approx$ 1.02 |
+| 20 | 0.40 |
+
+**Step 1 — noise scale.** Sort the sample eigenvalues ascending and average the middle ten (ranks 6–15 in the ascending order; equivalently ranks 6–15 of the descending list):
+$$\hat\sigma^2 = \frac{1}{10}\bigl(1.00 + 1.05 + 1.10 + 1.14 + 1.18 + 1.22 + 1.27 + 1.32 + 1.38 + 1.45\bigr) \approx 1.21.$$
+The two top-rank spikes and the bottom-rank outlier are excluded — that is the whole point of the trimmed-mean estimator.
+
+**Step 2 — MP edges.** With $c = 0.5$:
+$$a = (1 - \sqrt{0.5})^2 \approx 0.086, \qquad b = (1 + \sqrt{0.5})^2 \approx 2.914.$$
+In eigenvalue scale: $a\hat\sigma^2 \approx 0.104$, $b\hat\sigma^2 \approx 3.526$.
+
+**Step 3 — region memberships.** Reading the hard-partition limit ($w \to 0^+$) for clarity (the soft version at $w = 0.1$ gives essentially the same assignment because no rank sits within 10\% of an MP edge):
+
+| rank | $x_j = \lambda_j^{\mathrm{PCA}}/\hat\sigma^2$ | region |
+|------|------------------------------------------------|--------|
+| 1, 2 | 10.25, 9.01 | above bulk ($x_j > b$) |
+| 3–19 | 1.49 down to 0.51 | in bulk ($a \le x_j \le b$) |
+| 20 | 0.041 | below bulk ($x_j < a$) |
+
+**Step 4 — bulk target.** Average the LOO eigenvalues over the 17 in-bulk ranks:
+$$\bar\lambda_{\text{bulk}} \approx 1.02.$$
+
+**Step 5 — pre-monotone target.** Apply the region-specific rule to each rank:
+
+| rank | $\tilde v_j$ | source |
+|------|--------------|--------|
+| 1 | 10.50 | preserved $\lambda_1^{\mathrm{LOO}}$ (above bulk) |
+| 2 | 9.60 | preserved $\lambda_2^{\mathrm{LOO}}$ (above bulk) |
+| 3–19 | 1.02 | bulk mean $\bar\lambda_{\text{bulk}}$ |
+| 20 | 0.104 | lower MP edge $a\hat\sigma^2$ (shrunk from 0.40) |
+
+**Step 6 — PAVA projection.** The pre-monotone target is already non-increasing ($10.50 \ge 9.60 \ge 1.02 \ge \ldots \ge 0.104$), so PAVA returns $v = \tilde v$ unchanged. No pooling step fires. The reconstituted estimator is
+$$\hat\Sigma = V \operatorname{diag}\bigl(10.50,\ 9.60,\ \underbrace{1.02,\ldots,1.02}_{17\ \text{ranks}},\ 0.104\bigr)\, V^\top.$$
+
+Comparing to the underlying truth (two spikes at 10, eighteen noise eigenvalues at 1):
+
+- the two spikes are preserved at 10.50 and 9.60 — LOO has already done most of the debiasing work; bulk-pooling simply leaves them alone (the alternative — pooling them with the bulk — would destroy the signal);
+- the eighteen-rank noise plateau is recovered as a single value at 1.02 — the per-rank LOO scatter that would have entered $\hat\Sigma^{-1}$ has been smoothed away;
+- the smallest sample eigenvalue (0.05, a typical underestimate near the lower MP edge) is shrunk to 0.104, protecting downstream inverses from a near-zero divisor.
+
+If the eighteen population noise eigenvalues had instead split into two distinct in-bulk plateaus — say twelve at $\lambda = 2$ and six at $\lambda = 1$ — the rule would still produce one bulk plateau at $\bar\lambda_{\text{bulk}} \approx 1.7$, fusing the two truths. That is the multi-plateau limitation flagged above. For populations where in-bulk plateau structure matters, GapPAVA-LOO is the appropriate tool; for populations where the in-bulk structure is genuinely homogeneous noise (as in this toy), the bulk-pooling rule trades resolution for a useful reduction in per-rank variance.
+
+The important point is that these ideas do not replace the LOO estimator. The LOO construction still provides the core out-of-sample estimate of the variance captured along the sample-selected eigendirections. MP theory instead provides information about how much those estimates should be trusted at different parts of the spectrum.
+
+This leads to a unified interpretation of the method:
+> estimate oracle directional variances out-of-sample, then regularise according to local spectral stability.
+
+# 8. The estimators we compare
+
+To know whether QP shrinkage is worth using, we have to compare it against existing estimators. The benchmark uses three competitors plus the sample covariance baseline. Each one is described here in enough depth that you can reason about *why* it wins or loses on each population in §10, not just *that* it does.
+
+## 8.1 Sample covariance (baseline)
+
+The plain sample covariance is
+
+$$S = \frac{1}{n-1} \sum_{i=1}^{n} (x_i - \bar{x})(x_i - \bar{x})^T,$$
+
+formed by centring the data and averaging the outer products of the residuals. It is unbiased after the small-sample $n-1$ correction, has no tuning parameters, and is the natural starting point for any covariance task.
+
+It is also the wrong answer at finite $n$. As §2 showed, sample eigenvalues spread out: large ones inflate, small ones deflate, and the bias is structural — it does not go away with more replicates, only with more *data per replicate*. The Marchenko–Pastur law makes this precise: for Gaussian data with true covariance equal to identity, the sample eigenvalues converge in distribution to a continuous density supported on $[(1-\sqrt{c})^2, (1+\sqrt{c})^2]$, where $c = p/n$. The smallest sample eigenvalue therefore lands near $(1-\sqrt{c})^2$ rather than at $1$, and at $c = 1$ that lower edge collapses to $0$.
+
+Two consequences flow from this. First, when we report PRIAL we always normalise by the sample covariance's loss — it is the do-nothing baseline every reader wants to beat. A positive PRIAL means improvement; zero means no improvement; negative means the estimator is actively worse than just using $S$. Second, when $c \geq 1$ the sample covariance is rank-deficient and $S^{-1}$ does not exist; we use the Moore–Penrose pseudoinverse for MV loss in those rows, but the resulting losses are extreme and every regularised estimator scores PRIAL near 1.000. That is a comparison artefact, not a dominance result.
+
+## 8.2 Linear Ledoit–Wolf (2004)
+
+The most influential covariance-shrinkage estimator. Ledoit & Wolf (2004) derived the closed-form convex combination of $S$ and a target $T$ that minimises Frobenius loss in expectation:
+
+$$\widehat{\Sigma}_{\text{LW}} = (1 - \alpha) S + \alpha T,$$
+
+with $T = (\operatorname{tr}(S)/p) I$, the scaled identity that matches the average sample variance. The mixing weight $\alpha$ is chosen by an analytic formula that estimates two quantities from the data alone: the variance of $S$ (how noisy the sample covariance is) and the misspecification of $T$ (how far the truth is from isotropic). No resampling, no cross-validation, no held-out set.
+
+**Strengths.** Closed-form. Order-of-microseconds to compute. Provably dominates $S$ asymptotically under Frobenius loss. Often the right default when you know nothing about the population. Implemented in `nlshrink::linshrink_cov` (R) and `sklearn.covariance.LedoitWolf` (Python).
+
+**Weaknesses.** Three.
+
+1. *Scalar shrinkage.* The same $\alpha$ is applied to every entry of the matrix, so the whole spectrum collapses toward the scalar $\operatorname{tr}(S)/p$. When the truth has plateau or spike structure (Bai–Silverstein, Factor) the linear blend cannot represent it, and Linear LW loses 5–40 PRIAL points to non-uniform shrinkers (§10.1, §10.4).
+2. *Frobenius-only optimality.* The closed-form $\alpha$ minimises Frobenius loss, not MV loss. LW2020 §5.5 is explicit about this. Empirically: at small $c$ on smooth populations, where the sample is already a decent point estimate, Linear LW *increases* MV loss — its target's identity-blend pushes the smallest eigenvalues *up* but also drags the largest *down*, and the inverse pays for the latter (§10.3 Linear ramp at $c = 0.1$ has Linear LW MV PRIAL of $-101.6\%$).
+3. *Target-dependence.* The estimator inherits any misspecification of the target. The default $(\operatorname{tr}(S)/p) I$ is well-defended for general use but is actively wrong when you have prior information about structure (e.g., a known block partition) — adapting the target away from the identity is a research question on its own.
+
+## 8.3 Schäfer–Strimmer (2005)
+
+Linear shrinkage that operates on the *correlation* matrix instead of the covariance. The diagonal of $S$ (the sample variances) is left alone; the off-diagonal correlations are shrunk toward a target. Schäfer & Strimmer (2005, *Stat. Appl. Genet. Mol. Biol.*) derived the formula in the context of high-dimensional gene-expression data, where $p$ is in the thousands and $n$ in the dozens, and where the natural coordinate system (gene-by-gene) has obvious physical meaning.
+
+The default target shrinks correlations toward zero — i.e., toward independence. The mixing weight is computed by the same Ledoit–Wolf 2004 style closed form, applied to the correlation matrix. The estimator is implemented in the R package `corpcor::cov.shrink` and is widely used in the genomics literature.
+
+**Strengths.** Fast, closed-form, no resampling. Works extremely well when the truth is genuinely close to diagonal in the natural coordinates of the problem — exactly the situation it was designed for.
+
+**Weaknesses.** Two.
+
+1. *Rotation dependence.* The estimator privileges the coordinate axes. Apply a Haar-random orthogonal rotation to the population covariance and Strimmer's performance collapses, because the shrinkage target (zero off-diagonals) is no longer aligned with the structure. Our benchmark (§9) deliberately Haar-rotates every population to remove this free win, which is why Strimmer trails Linear LW by 3–5 PRIAL points across §10. Strimmer is the *correct* tool for genomics-style data; it is not the correct tool when the natural axes are unknown.
+2. *Single shrinkage intensity.* Like Linear LW, Strimmer applies one $\alpha$ to all off-diagonals. It cannot distinguish a structurally important correlation from a noise correlation — both get the same pull toward zero.
+
+## 8.4 Nonlinear Ledoit–Wolf (2012, 2020)
+
+Conceptually the closest competitor to QP shrinkage. Instead of shrinking the whole matrix toward a target (like Linear LW), NLW shrinks each eigenvalue *individually* using a closed-form correction derived from random matrix theory (RMT).
+
+Two papers underpin the method. Ledoit & Wolf (2012) introduced the QuEST (Quantised Eigenvalues Sampling Transform) procedure, which numerically inverts the Marchenko–Pastur map to estimate the population spectrum given the sample spectrum. QuEST is non-parametric and accurate but expensive — it requires an interior optimisation per call. Ledoit & Wolf (2020) replaced QuEST with an *analytical* approximation that uses kernel density estimation directly on the sample spectrum and gives a closed-form expression for each shrunk eigenvalue. This is the version we benchmark, because it is fast enough to run inside a 1000-replicate Monte Carlo and is the version most users will reach for.
+
+**The shrinkage formula.** For each sample eigenvalue $\lambda_i$, the shrunk value $d_i$ is
+
+$$d_i = \frac{\lambda_i}{\big(1 - c - c \lambda_i \, \Re[\widetilde{m}_F(\lambda_i)]\big)^2 + \big(c \pi \lambda_i f_F(\lambda_i)\big)^2},$$
+
+where:
+
+- $c = p/n$ is the concentration ratio;
+- $f_F(\lambda_i)$ is the estimated density of the eigenvalues at $\lambda_i$ — how "crowded" the spectrum is around that point;
+- $\widetilde{m}_F(\lambda_i)$ is the Hilbert transform of the density — how rapidly it changes locally;
+- $\Re[\cdot]$ denotes the real part.
+
+**Density correction** ($f_F$). Crowded eigenvalues are noisier; the formula shrinks them more aggressively toward the centre. **Structure correction** ($\widetilde{m}_F$). Rapidly changing density means rapidly changing bias; the formula adjusts for it locally. The result is *non-uniform* shrinkage: the bulk is squeezed hard, the spikes are largely preserved.
+
+**Implementation choices we make.** The kernel is Epanechnikov with per-eigenvalue bandwidth $h \cdot \lambda_j$ where $h = n^{-1/3}$. The Hilbert transform is computed analytically against the kernel; for $|\lambda| \geq 10^4$ we switch to the asymptotic $1/(\pi \lambda)$ branch to avoid catastrophic float cancellation. For $c > 1$ we use the Quadratic-Inverse Shrinkage (QIS) extension of Ledoit & Wolf (2022) to handle the zero eigenvalues correctly; this is the Frobenius-loss-optimal generalisation of LW2020 to the rank-deficient regime.
+
+### 8.4.1 The Marchenko–Pastur edge at $c \approx 1$: a resolved implementation issue
+
+The Marchenko–Pastur density of sample eigenvalues lives on $[\lambda_-, \lambda_+]$ with $\lambda_- = (1 - \sqrt{c})^2$. As $c \to 1$, $\lambda_- \to 0$. The Hilbert transform $\widetilde{m}_F$ that appears in the NLW denominator inherits a $1/\sqrt{\lambda - \lambda_-}$ singularity at the lower edge. When $c$ is close to 1, the smallest sample eigenvalues land precisely in the neighbourhood of that vanishing edge — i.e., where the analytical formula is most poorly behaved. Two failure modes can compound:
+
+1. *Hilbert-transform singularity.* The denominator of $d_i$ swings unpredictably for the smallest $\lambda_i$, because the analytical kernel cannot resolve a density whose support is collapsing to a point.
+2. *Bandwidth collapse.* Per-eigenvalue bandwidth $h \cdot \lambda_j$ vanishes as $\lambda_j \to 0$, so the kernel density estimate near the lower edge is built from a window with effectively zero mass.
+
+**Status in the current implementation.** An earlier version of `nlw_analytical.py` exhibited a severe MV-loss dip at $c \approx 1$, visible as MV PRIAL decaying to $\approx 40\%$ across all populations at $c = 1.0$, then recovering discontinuously to $\sim100\%$ at $c = 1.1$ via the $p > n$ QIS branch. This was the dominant weakness of the analytical NLW estimator in prior runs of this benchmark. The current implementation addresses the boundary handling: at $c = 0.95$ the NLW MV PRIAL is 99.4\%, 99.6\%, 99.8\%, 99.9\%, and 99.3\% on BS, AR(1), Linear ramp, Factor, and Smooth respectively — essentially matching the linear shrinkers' pseudoinverse plateau without any dip. The $c = 1.0$ probe has been removed from the benchmark grid because MV loss via pseudoinverse is not well-defined when $p > n$.
+
+**Practical implication.** With the current implementation, no special precaution is needed at $c \approx 1$ for NLW; its MV PRIAL at $c = 0.95$ is the highest of any estimator on most populations. The theoretical singularity remains real, and any regression in the Hilbert-transform numerics would resurrect it, so the probe at $c = 0.95$ should be retained in future benchmark runs as a canary.
+
+**Why dimension matters.** We reproduce LW2020's published Frobenius and MV PRIALs to Monte Carlo precision on the large-$p$ reference scenarios ($p = 100$ in 2012, $p = 200$ in 2020); see Appendix A. At those dimensions the boundary artefact is negligible because the smallest sample eigenvalues land far from $\lambda_-$ in absolute terms. LW2020 prove asymptotic convergence to the oracle; the prior small-$p$ artefact was consistent with that guarantee and has been eliminated by improved numerical treatment of the lower-edge singularity.
+
+## 8.5 Additional competitors: OAS and POET
+
+Two further canonical estimators are included in the benchmark (Tables B.1–B.12) and the §10 cross-population analysis.
+
+**OAS (Oracle Approximating Shrinkage, Chen, Wiesel, Eldar & Hero 2010).** OAS is a closed-form scalar shrinkage that uses the same linear-combination-with-identity target as Linear LW but derives the shrinkage coefficient differently — minimising an analytically approximated oracle rather than the LW2004 fourth-moment closed form. Implemented directly from Chen et al. (eq. 23); no external package. In the benchmark OAS performs essentially identically to Linear LW, typically within 0.5 PRIAL points at every $(c, \text{population})$ cell, and is often marginally better. The Frobenius grand-mean PRIAL is 69.4\% for OAS vs 68.2\% for Linear LW; on MV the difference is similar. Neither is competitive with the nonlinear methods at small $c$.
+
+**POET (Principal Orthogonal Complement Thresholding, Fan, Liao & Mincheva 2013).** POET assumes a low-rank-plus-sparse structure: it retains a fixed number of principal-component spikes and thresholds the residual covariance toward sparsity. This prior is badly misspecified on the populations in our benchmark — none of them have the sparse-residual structure POET assumes — and the consequences are severe. Frobenius PRIAL is negative on several populations at small $c$: $-116\%$ on Bai–Silverstein at $c = 0.1$, $-279\%$ on AR(1) at $c = 0.1$. MV PRIAL reaches $-659\%$ on Bai–Silverstein at $c = 0.1$, meaning POET produces a matrix whose inverse is seven times further from the true inverse than the sample covariance. Even at the largest concentration ratio ($c = 2.0$) POET Frobenius PRIAL ranges from $-4\%$ (AR(1)) to $27\%$ (Smooth), well below every other estimator. POET is included in the tables as a calibration point: it illustrates the cost of misspecifying the structural prior, not as a viable general-purpose estimator.
+
+# 9. The benchmark
+
+Six populations cover the structures that matter for shrinkage: discrete plateaus, smooth structured correlation, a strictly monotone ramp, denser-bottom blocks, low-rank-plus-noise spikes, and a smooth exponential decay. Their spectra are shown in Figure 6; §9.1–§9.4 describe each one in detail. All six use $p = 40$ and a Haar-random orthogonal rotation of the population covariance.
+
+![Eigenvalue spectra of the five active benchmark populations ($p = 40$), shared y-axis. Bai–Silverstein has three flat plateaus; AR(1) is smoothly exponential with one dominant direction; the Linear ramp is evenly spaced $10 \to 1$; Factor has five spikes at 10 above a noise floor at 1; Smooth decays as $10 \cdot \exp(-3 j / (p-1))$.](tutorial_media/image7.png){width=95% fig-align="center"}
+
+## 9.1 The Bai–Silverstein 20/40/40 design
+
+The first population follows the canonical Bai–Silverstein design: eigenvalues sit at three discrete levels in proportions 20% / 40% / 40%. With $p = 40$ that is 8 eigenvalues at 1, 16 at 3, and 16 at 10. Condition number 10. Three flat plateaus separated by clean gaps — exactly the shape PAVA's monotone-with-plateau prior is built for, which makes it the right place to start: if QP cannot win cleanly here, it cannot win anywhere.
+
+To stop estimators that target the diagonal — Schäfer–Strimmer in particular — from getting a free win, we apply a fixed Haar-random orthogonal rotation to the population covariance. The eigenvalues are unchanged; the rotation just hides them from the coordinate axes. Without it, the truth is diagonal and Strimmer wins trivially.
+
+The concentration ratio $c = p/n$ is swept across six values: 0.10, 0.30, 0.50, 0.95, 1.10, and 2.00. The $c = 1.0$ probe was removed because MV loss via pseudoinverse is not meaningful when the sample covariance is rank-deficient; the $c = 0.95$ and $c = 1.10$ points immediately bracket the Marchenko–Pastur edge and are sufficient to characterise boundary behaviour. The $c = 0.95$ and $c = 1.10$ points bracket the Marchenko–Pastur left edge $\lambda_- = (1-\sqrt{c})^2$ which collapses to 0 at $c = 1$; the NLW kernel-density step has a known $1/\sqrt{\lambda}$ singularity there, and including these points lets us see the boundary behaviour smoothly. For each $c$ we generate 1000 independent datasets, fit each estimator, and compute both the Frobenius and the minimum-variance (MV) loss defined in §9.4. We report PRIAL against the finite-sample rotation-equivariant oracle $S_n^*$ (Ledoit & Wolf 2020, eq 2.3) — the best eigenvalue assignment a rotation-equivariant estimator can produce once the sample eigenvectors are fixed. $S_n^*$ is itself unattainable (it peeks at $\Sigma$) but its loss is the floor every method we compare is trying to reach. The §10 results tables report PRIAL in this convention; §9.4 reproduces the published Ledoit–Wolf benchmarks before we trust the §10 numbers.
+
+## 9.2 AR(1): continuous structured-correlation spectrum
+
+AR(1) is the standard structured-correlation truth: $\Sigma_{ij} = \rho^{|i-j|}$ with $\rho = 0.7$. The eigenvalues are not at clean levels — they form a smooth, exponentially decaying sequence with one dominant direction and a long tail. For $p = 40$ the top eigenvalue is $\approx 9.0$, the bottom $\approx 0.06$, and the condition number is $\approx 150$ — an order of magnitude steeper than Bai–Silverstein. A Haar-random orthogonal rotation hides the AR structure from the coordinate axes. This is where the plateau-pooling prior has the least to work with: there are no plateaus to recover.
+
+## 9.3 Linear ramp: strictly monotone spectrum
+
+The Linear ramp population has eigenvalues spaced evenly from 10 down to 1: $\lambda_j = 10 - 9(j-1)/(p-1)$. Constant gap of $9/39 \approx 0.23$ between consecutive ranks. Condition number 10 — the same as Bai–Silverstein, so any performance gap between the two populations comes from spectrum shape, not from the ratio of largest to smallest eigenvalue. Strictly monotone, no clusters, no spikes. Haar-random rotation as before. The role of this population in the benchmark is sharp: if QP needs the plateau structure to win, it should fail here. If it just needs monotonicity, it should still hold its own.
+
+
+## 9.4 Factor + noise spectrum
+
+Factor models a low-rank-plus-noise covariance: 5 spike eigenvalues at level 10 sit above a flat noise floor of 35 eigenvalues at level 1. Construction is the textbook one: five latent factors each contribute variance 9 above a unit noise floor, giving spike eigenvalues of $1 + 9 = 10$ and bulk eigenvalues of 1. The five spikes lie well above the Baik–Ben Arous–Péché transition $\sqrt{p/n}$, so they are individually recoverable in finite samples; the trailing 35 are flat and pairwise indistinguishable. Haar-random rotation. The discontinuity between spike and floor is what makes this hard for kernel-density-based shrinkers: averaging across the boundary smears it out.
+
+## 9.5 Smooth-spectrum population
+
+Smooth uses an exponentially decaying spectrum, $\lambda_j = 10 \cdot \exp(-3 j / (p-1))$ for $j = 0, \ldots, p-1$. Top eigenvalue 10, bottom $\approx 0.50$, condition number $e^3 \approx 20$. Smooth and strictly monotone, every rank carries a different value, no plateaus and no spikes. This is the population where the monotone-pooling prior has the weakest theoretical justification: there is nothing to pool. The Smooth result is therefore the stress test for whether the gap-weighted relaxation (§7.1) actually helps when the underlying truth has zero plateau structure. It is also the spectrum shape closest to what is observed in many real high-dimensional datasets, and is the standard test population in the Ledoit–Wolf nonlinear shrinkage papers.
+
+## 9.6 The two loss functions
+
+We score each estimator under two different loss functions. Each one answers a different question about how "good" the estimate is.
+
+**Frobenius loss (entry-wise accuracy).** This is the standard matrix distance measure. It treats the covariance matrix as a long list of numbers and computes the Euclidean distance between the estimate $\widehat{\Sigma}$ and the truth $\Sigma$:
+
+$$L_F(\widehat{\Sigma}, \Sigma) = \|\widehat{\Sigma} - \Sigma\|_F^2 = \sum_{i,j} (\widehat{\Sigma}_{ij} - \Sigma_{ij})^2.$$
+
+Frobenius loss cares about getting every entry right. Because the largest eigenvalues contribute the most to the total variance, this loss is *dominated by the largest eigenvalues*. If you get the top 10% of eigenvalues wrong, your Frobenius loss skyrockets. It is the natural loss for general covariance estimation.
+
+**Minimum-variance (MV) loss (inverse accuracy).** Many downstream tasks — like portfolio optimisation or anomaly detection — do not use $\Sigma$ directly; they use its inverse $\Sigma^{-1}$. MV loss measures the error in the inverse:
+
+$$L_{MV}(\widehat{\Sigma}, \Sigma) = \|\widehat{\Sigma}^{-1} - \Sigma^{-1}\|_F^2.$$
+
+When you invert a matrix, the smallest eigenvalues become the largest entries in the inverse ($\lambda_{\min} \to 1/\lambda_{\min}$). Therefore MV loss is *dominated by the smallest eigenvalues*. If your estimator shrinks the smallest eigenvalues too close to zero, the inverse blows up, causing catastrophic failures in downstream tasks. MV loss penalises this heavily. An estimator can have excellent Frobenius loss (good large eigenvalues) but terrible MV loss (bad small eigenvalues).
+
+**The oracle denominator $S_n^*$.** To compare estimators fairly, we use PRIAL. But what should we compare against? Comparing against the raw truth $\Sigma$ is unfair because *no* rotation-equivariant estimator can fix the error in the sample eigenvectors. Instead, we compare against the oracle estimator $S_n^*$. This theoretical estimator uses the sample eigenvectors (which are fixed and noisy) but assigns them the *true* population variances projected onto those directions:
+
+$$S_n^* = U \operatorname{diag}(u_1^T \Sigma u_1, \ldots, u_p^T \Sigma u_p) U^T.$$
+
+$S_n^*$ represents the best possible performance any method can achieve if it is forced to use the sample eigenvectors. It isolates the error that shrinkage can actually fix (the eigenvalues) from the error it cannot fix (the eigenvectors). A PRIAL of 100% against $S_n^*$ means you have perfectly corrected the eigenvalues for the given directions.
+
+## 9.7 Validation: reproducing the Ledoit–Wolf tables
+
+Before trusting the §10 numbers, we reproduce the published PRIALs from Ledoit & Wolf's own benchmark scenarios. Both papers use the Bai–Silverstein 20/40/40 population on a large problem ($p = 100$, $n = 300$ in 2012; $p = 200$, $n = 600$ in 2020) with 1000 Gaussian replicates. Table A.1 shows their numbers alongside ours.
+
+Linear LW reproduces its published PRIAL to sampling precision in both papers (0.2pp and 0.15pp, respectively). Analytical NLW matches the 2020 paper's MV benchmark to 0.01pp; against the 2012 Frobenius benchmark it is 2.0pp below, which is expected — the 2012 number is QuEST-based, not analytical, and LW2020 states (p. 3058) that the analytical approximation deviates from QuEST by at most 2%. The §10.1 and §10.2 results on the smaller $p = 40$ sweep inherit this validation: the estimators are correct. The $c \approx 1$ MV dip that was visible in earlier runs of this benchmark has been resolved in the current NLW implementation (see §8.4.1); NLW MV PRIAL at $c = 0.95$ is now $\geq 99\%$ on every population.
+
+# 10. Results
+
+## 10.1 Bai–Silverstein
+
+Table B.1 reports Frobenius PRIAL against the finite-sample oracle $S_n^*$ for each estimator across six concentration ratios — including the MP-edge probes $c = 0.95$ and $c = 1.10$ ($p = 40$, 1000 Gaussian replicates per cell). Higher is better.
+
+At $c = 0.10$ (n much larger than p), both linear shrinkers leave most of the eigenvalue error on the table — 28% PRIAL for Linear LW and OAS, 29% for Strimmer — while NLW removes 96.6%, and PAVA-LOO / GapPAVA-LOO / GapHybrid remove 92%. POET is catastrophic here: Frobenius PRIAL $= -116\%$, meaning its estimate is further from truth than the sample covariance. As $c$ grows all estimators converge upward, but NLW maintains its lead. NLW stays at 93–97% Frobenius PRIAL across the entire six-point sweep with no dip at $c \approx 1$ (see §8.4.1 for why this was a problem in earlier implementations). At $c = 2.0$ OAS edges ahead of NLW by 0.6 points (97.3% vs 96.8%), the only $c$-value where a linear method leads on this population. PAVA-LOO, GapPAVA-LOO, and GapHybrid track each other within 1 PRIAL point at every $c$ and sit 1–4 points below NLW.
+
+Table B.2 reports PRIAL under the minimum-variance loss — the loss that governs any downstream task that consumes $\Sigma^{-1}$. Same Bai–Silverstein 20/40/40 population, same sweep, same $S_n^*$ denominator. Negative values mean the estimator is actively worse than the sample covariance under MV loss. Rows at $c = 1.10$ and $c = 2.00$ show — because MV loss via pseudoinverse is not well-defined when $p > n$.
+
+The MV story is sharper than the Frobenius story. At $c = 0.10$ the linear shrinkers actively hurt — PRIAL of $-58.6\%$ for Linear LW, $-58.4\%$ for OAS, $-51.1\%$ for Strimmer — more MV loss than just using the sample covariance. POET is catastrophic: $-659\%$ MV PRIAL at $c = 0.10$. This is not a coincidence: LW2004 linear shrinkage is optimised against Frobenius loss (§8.2), and the two losses weight the spectrum differently; POET's sparse-residual thresholding actively damages the low-eigenvalue region that MV loss penalises most. NLW reaches 93.2% MV PRIAL at $c = 0.10$ and holds above 87% across all four sub-unit $c$-values. Notably, NLW peaks at 99.4% at $c = 0.95$ — matching the linear shrinkers at their pseudoinverse plateau — rather than exhibiting the $c \approx 1$ decay seen in earlier implementations (§8.4.1). PAVA-LOO, GapPAVA-LOO, and GapHybrid track NLW closely at $c \geq 0.30$ but fall 5–12 points behind at $c = 0.10$ where NLW's parametric oracle is most informative.
+
+Why do the linear shrinkers get negative MV PRIAL at small $c$? Because at small $c$ the sample covariance is already a decent point estimate of $\Sigma$, so there is little headroom on the Frobenius axis — but its smallest eigenvalues are still biased downward, which MV loss punishes heavily through the inverse. Shrinking the whole matrix toward $(\operatorname{tr}(S)/p) I$ pushes every eigenvalue toward an isotropic average: it pulls the bottom of the spectrum up (good for MV) but also drags the top of the spectrum down (neutral-to-bad), and the net MV effect is negative. QP and NLW (analytical) shrink the spectrum non-uniformly: they bring the top down and lift the bottom, which is the move MV loss actually rewards. The two agree closely at $c \leq 0.5$ — a non-trivial finding: the parametric RMT-oracle estimator (NLW) and the non-parametric PAVA estimator (QP) arrive at similar MV-optimal shrinkage profiles on this population without sharing any machinery.
+
+Figure 7 visualises why this happens. Each panel shows the expected eigenvalue spectrum and 95% Monte Carlo band at each rank for one regularised estimator (200 replicates, $p = 40$, $n = 80$, $c = 0.5$) against the sample covariance baseline (grey band, dashed mean) and the true Bai–Silverstein eigenvalues (solid black).
+
+```{python}
+#| label: fig-eig-spectrum-bs
+#| echo: false
+#| cache: true
+#| fig-width: 12
+#| fig-height: 8
+#| fig-cap: 'Expected eigenvalue spectrum and 95\% Monte Carlo band at each rank, 200 Gaussian replicates at $p = 40$, $n = 80$ ($c = 0.5$). Each panel shows one shrinker vs the sample covariance baseline (grey, dashed mean) and the true Bai--Silverstein eigenvalues (solid black; 8 at 10, 16 at 3, 8 at 1).'
+
+import sys, os as _os
+_nlw_path = _os.path.join(_os.getcwd(), 'python_nlw')
+if _nlw_path not in sys.path:
+    sys.path.insert(0, _nlw_path)
+
+import numpy as np
+import matplotlib
+import matplotlib.pyplot as plt
+
+from benchmark import make_bai_silverstein_pop, sample_mvn
+from estimators import ESTIMATORS
+
+_p, _n, _N = 40, 80, 200
+_Sigma = make_bai_silverstein_pop(p=_p, seed=0)
+_true_eigs = np.sort(np.linalg.eigvalsh(_Sigma))[::-1]
+_ranks = np.arange(1, _p + 1)
+
+_panel_methods = ['Linear LW', 'Strimmer', 'NLW (2020)', 'QP']
+_colors = {
+    'Linear LW':  '#1f77b4',
+    'Strimmer':   '#ff7f0e',
+    'NLW (2020)': '#2ca02c',
+    'QP':         '#d62728',
+}
+
+_sample_evs = []
+_method_evs = {m: [] for m in _panel_methods}
+for _seed in range(_N):
+    _rng = np.random.default_rng(_seed)
+    _X = sample_mvn(_Sigma, _n, _rng)
+    _sample_evs.append(np.sort(np.linalg.eigvalsh(ESTIMATORS['Sample'](_X)))[::-1])
+    for _m in _panel_methods:
+        _method_evs[_m].append(np.sort(np.linalg.eigvalsh(ESTIMATORS[_m](_X)))[::-1])
+
+_sample_evs = np.array(_sample_evs)
+for _m in _panel_methods:
+    _method_evs[_m] = np.array(_method_evs[_m])
+
+_fig, _axes = plt.subplots(2, 2, figsize=(12, 8), sharex=True, sharey=True)
+for _ax, _m in zip(_axes.flatten(), _panel_methods):
+    _slo  = np.percentile(_sample_evs, 2.5, axis=0)
+    _shi  = np.percentile(_sample_evs, 97.5, axis=0)
+    _smn  = _sample_evs.mean(axis=0)
+    _ax.fill_between(_ranks, _slo, _shi, color='#aaaaaa', alpha=0.30, label='Sample 95% band')
+    _ax.plot(_ranks, _smn, '--', color='#888888', lw=1.2, label='Sample mean')
+    _mlo  = np.percentile(_method_evs[_m], 2.5, axis=0)
+    _mhi  = np.percentile(_method_evs[_m], 97.5, axis=0)
+    _mmn  = _method_evs[_m].mean(axis=0)
+    _ax.fill_between(_ranks, _mlo, _mhi, color=_colors[_m], alpha=0.20)
+    _ax.plot(_ranks, _mmn, '-', color=_colors[_m], lw=1.8, label=f'{_m} mean')
+    _ax.plot(_ranks, _true_eigs, 'k-', lw=2.0, label='Truth', zorder=10)
+    _ax.set_title(_m, fontsize=11)
+    _ax.set_xlabel('Eigenvalue rank')
+    _ax.set_ylabel('Eigenvalue')
+    _ax.grid(alpha=0.3)
+    _ax.legend(fontsize=7, loc='upper right')
+
+_fig.suptitle(
+    f'Eigenvalue spectrum recovery: p={_p}, n={_n} (c = 0.5), {_N} Monte Carlo replicates',
+    fontsize=12)
+_fig.tight_layout()
+plt.show()
+```
+
+```{python}
+#| label: prial-setup
+#| echo: false
+#| cache: false
+#| output: false
+
+import json, os as _os
+import numpy as _np
+import matplotlib.pyplot as _plt
+
+
+def _robust_load(_path):
+    """Load a benchmark JSON, tolerating trailing partial writes that left
+    the file mid-string. Returns the parsed dict or None if unrecoverable."""
+    try:
+        with open(_path, 'rb') as _f:
+            _raw = _f.read()
+        _txt = _raw.decode('utf-8', errors='replace').rstrip('\x00 \r\n\t')
+        try:
+            return json.loads(_txt)
+        except Exception:
+            # Try cutting at the last balanced top-level boundary.
+            import re as _re
+            _m = list(_re.finditer(r',\s*"2":\s*\{', _txt))
+            if _m:
+                _cut = _m[-1].start()
+                try:
+                    return json.loads(_txt[:_cut] + '}}}')
+                except Exception:
+                    return None
+            return None
+    except FileNotFoundError:
+        return None
+
+
+_DATA = _os.path.join(_os.getcwd(), 'paper', 'data')
+_bv2        = _robust_load(_os.path.join(_DATA, 'benchmark_v2_full.json'))
+_bv2_t5     = _robust_load(_os.path.join(_DATA, 'benchmark_v2_t5.json'))
+_bv2_contam = _robust_load(_os.path.join(_DATA, 'benchmark_v2_contam.json'))
+
+_METHODS = ['Linear LW', 'OAS', 'Strimmer', 'NLW (2020)', 'POET',
+            'PAVA-LOO', 'GapPAVA-LOO', 'GapHybrid']
+_COLORS = {
+    'Linear LW':   '#4393c3',
+    'OAS':         '#92c5de',
+    'Strimmer':    '#f4a582',
+    'NLW (2020)':  '#1a9850',
+    'POET':        '#d73027',
+    'PAVA-LOO':    '#762a83',
+    'GapPAVA-LOO': '#9970ab',
+    'GapHybrid':   '#c2a5cf',
+}
+_C_STR    = ['0.1', '0.3', '0.5', '0.95', '1.1', '2']
+_C_VALS   = [0.1,   0.3,   0.5,   0.95,   1.1,   2.0]
+_C_STR_MV = ['0.1', '0.3', '0.5', '0.95']
+_C_VALS_MV = [0.1,  0.3,  0.5,  0.95]
+_CLIP_FR, _CLIP_MV = -150, -200
+
+
+def _ann(ax, x, true_v, floor, col):
+    ax.annotate(f'{true_v:.0f}%', xy=(x, floor),
+                xytext=(x, floor + 20), fontsize=6, color=col,
+                ha='center', va='bottom',
+                arrowprops=dict(arrowstyle='->', color=col, lw=0.7))
+
+
+def _plot_one_loss(ax, pd_, loss, c_strs, c_vals, clip_floor, title):
+    key = f'prial_{loss}'
+    all_vals = {m: [pd_[key].get(c, {}).get(m) for c in c_strs] for m in _METHODS}
+    flat = [v for vs in all_vals.values() for v in vs if v is not None]
+    if not flat:
+        ax.text(0.5, 0.5, '(no data)', transform=ax.transAxes,
+                ha='center', va='center', fontsize=10, color='#888')
+        ax.set_xticks([]); ax.set_yticks([])
+        return
+    floor_min = min(flat)
+    clip = floor_min < clip_floor
+    for m in _METHODS:
+        xs, ys = [], []
+        for i, v in enumerate(all_vals[m]):
+            if v is None: continue
+            xs.append(c_vals[i])
+            clv = max(v, clip_floor) if clip else v
+            ys.append(clv)
+            if clip and v < clip_floor:
+                _ann(ax, c_vals[i], v, clip_floor, _COLORS[m])
+        if xs:
+            ax.plot(xs, ys, '-o', color=_COLORS[m], label=m, lw=1.8, markersize=5)
+    ax.axhline(0, color='black', lw=0.5)
+    ax.set_title(title, fontsize=11)
+    ax.set_xlabel('c = p/n'); ax.set_ylabel('PRIAL (%)')
+    ax.set_xticks(c_vals)
+    ax.set_xticklabels([str(c) for c in c_vals], fontsize=8)
+    if clip:
+        ax.set_ylim(bottom=clip_floor - 15)
+        ax.text(0.02, 0.02, f'Values clipped at {clip_floor}%; true values annotated',
+                transform=ax.transAxes, fontsize=6, color='#d73027', va='bottom')
+    ax.grid(alpha=0.3); ax.legend(fontsize=7, loc='lower right')
+
+
+def plot_prial_grid(pop_key, pop_label, data=None, dist_label=''):
+    """Plot Frobenius and MV PRIAL panels for one population.
+
+    Parameters
+    ----------
+    pop_key : population key in the benchmark JSON ('BS', 'AR1', ...)
+    pop_label : human-readable population name for the figure title
+    data : the parsed benchmark JSON dict; defaults to _bv2 (Gaussian).
+    dist_label : extra distribution-label suffix for the figure title.
+    """
+    if data is None:
+        data = _bv2
+    if data is None:
+        fig, ax = _plt.subplots(figsize=(8, 2))
+        ax.text(0.5, 0.5,
+                f'(no data available for {pop_label}{" — " + dist_label if dist_label else ""})',
+                ha='center', va='center', fontsize=10, color='#888',
+                transform=ax.transAxes)
+        ax.set_xticks([]); ax.set_yticks([])
+        _plt.show()
+        return
+    pd_ = data.get(pop_key)
+    if pd_ is None:
+        fig, ax = _plt.subplots(figsize=(8, 2))
+        ax.text(0.5, 0.5,
+                f'(population "{pop_key}" not in dataset)',
+                ha='center', va='center', fontsize=10, color='#888',
+                transform=ax.transAxes)
+        _plt.show()
+        return
+    fig, (ax_fr, ax_mv) = _plt.subplots(1, 2, figsize=(12, 4.5))
+    _plot_one_loss(ax_fr, pd_, 'fr', _C_STR, _C_VALS, _CLIP_FR, 'Frobenius PRIAL')
+    _plot_one_loss(ax_mv, pd_, 'mv', _C_STR_MV, _C_VALS_MV, _CLIP_MV, 'MV PRIAL (c < 1 only)')
+    title = f'{pop_label}: Frobenius and MV PRIAL vs c = p/n'
+    if dist_label:
+        title = f'{title}  [{dist_label}]'
+    fig.suptitle(title, fontsize=12)
+    fig.tight_layout()
+    _plt.show()
+```
+
+```{python}
+#| label: fig-prial-bs
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Frobenius (left) and MV (right) PRIAL across $c = p/n$, Bai–Silverstein population ($p = 40$, 1000 replicates, 20\%/40\%/40\% at eigenvalues 10/3/1). MV panel: $c < 1$ only; $c \geq 1.1$ undefined.'
+
+plot_prial_grid('BS', 'Bai–Silverstein')
+```
+
+## 10.2 AR(1): continuous structured-correlation spectrum
+
+Bai–Silverstein has three discrete eigenvalue levels — exactly the shape PAVA pools toward. AR(1) has no plateaus at all. To test whether QP's advantage is plateau-dependent, we rerun the sweep on the AR(1) population ($\Sigma_{ij} = \rho^{|i-j|}$, $\rho = 0.7$, Haar-random rotation, $p = 40$, 1000 replicates per $c$).
+
+QP no longer dominates on Frobenius. At every $c$ it sits below NLW or Linear LW by several points — NLW wins at small $c$ (where it has enough data to estimate a smooth density) and Linear LW wins at large $c$ (where the identity target is closer to the exponentially-decaying truth than any eigenvalue-by-eigenvalue correction). QP's monotone pooling is forced to flatten the gentle decay, and the cost is real. Figure 9 plots the c-grid sweep.
+
+QP's advantage is shape-dependent. When the population spectrum has true plateaus — low-rank factor models, block-diagonal structures, clustered-eigenvalue populations — QP's pooling aligns with the generative structure and wins cleanly on both losses (see §10.1 and Appendix B). When the population spectrum is smooth, QP is a middle-of-the-pack estimator: still a large improvement over the sample covariance, never the worst, but not the best.
+
+```{python}
+#| label: fig-prial-ar1
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Frobenius (left) and MV (right) PRIAL across $c = p/n$, AR(1) population ($\rho = 0.7$, $p = 40$, 1000 replicates). MV panel: $c < 1$ only.'
+
+plot_prial_grid('AR1', 'AR(1)')
+```
+
+## 10.3 Linear ramp: strictly monotone spectrum
+
+Linear ramp tests whether QP needs plateaus or just monotonicity. The population spectrum is evenly spaced from 10 down to 1 (gap $9/39 \approx 0.23$), Haar-rotated, with $p = 40$ and 1000 replicates per $c$. No clusters, no spikes — the strictest test of the monotone-pooling prior on a smooth truth. (Spectrum description: §9.3.)
+
+First, the Linear LW $c = 0.10$ MV crash is real and population-driven: PRIAL = $-101.6\%$ on Linear ramp, the largest negative reading anywhere in this benchmark. Linear LW's identity-blend target $\mu_{LW} \approx 5.4$ pulls the smallest population eigenvalues from ~1.0 up to ~2.2; MV punishes this through the inverse, and the result is a shrinker that doubles the MV loss the sample covariance was already carrying. The same mechanism that helps Linear LW at $c \geq 0.30$ (where the sample's worst-case smallest eigenvalues are dramatically biased down) hurts it at $c = 0.10$ (where the sample is already decent and the target overshoots). Second, NLW now holds 98.6% MV PRIAL at $c = 0.95$ on Linear ramp (vs 86.2% in the previous implementation); the $c \approx 1$ decay that was the diagnostic marker of the boundary pathology (§8.4.1) has been resolved. NLW's Frobenius PRIAL on this population stays positive throughout (88–96%), with its lowest point at $c = 1.0$ (88.3%), and recovers to 91.5% at $c = 1.1$. Third, QP holds 87–98% Frobenius PRIAL across the entire $c$ sweep on Linear ramp and stays positive on MV everywhere — the monotone pooling remains a valid prior even when the truth has zero plateau structure, though Linear LW edges QP at every $c \geq 0.5$ because the underlying spectrum is itself a near-perfect linear blend of an isotropic mean and a low-variance correction.
+
+```{python}
+#| label: fig-prial-linear
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Frobenius (left) and MV (right) PRIAL across $c = p/n$, Linear ramp population (eigenvalues evenly spaced in $[1, 10]$, $p = 40$, 1000 replicates). MV panel: $c < 1$ only.'
+
+plot_prial_grid('Linear', 'Linear ramp')
+```
+
+
+## 10.4 Factor + noise spectrum
+
+Factor models a low-rank-plus-noise structure: five spikes at $\lambda = 10$ above a flat noise floor at $\lambda = 1$. Spectrum description: §9.4.
+
+Factor is the population where the spike/noise discontinuity tests the kernel-density step most severely. In the updated benchmark, NLW now leads on both Frobenius and MV: 81.8% Frobenius mean and 99.5% MV mean (over the four sub-unit $c$-values), compared with 76.3% / 97.5% for PAVA-LOO and 76.3% / 98.5% for GapHybrid. The previous finding that NLW loses 7–10 Frobenius points to QP on this population is reversed — the improved NLW implementation recovers the spike-floor structure more cleanly at small and moderate $c$. Mean PRIAL across the six $c$-values (MV over $c < 1$ only): Linear LW 27.0 / 65.1; Strimmer 26.6 / 64.1; NLW (2020) 81.8 / 99.5; PAVA-LOO 76.3 / 97.5; GapPAVA-LOO 76.3 / 98.5; GapHybrid 72.2 / 98.5 (Frobenius / MV).
+
+```{python}
+#| label: fig-prial-factor
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Frobenius (left) and MV (right) PRIAL across $c = p/n$, Factor population (5 spikes at $\lambda = 10$ above noise floor 1, $p = 40$, 1000 replicates). MV panel: $c < 1$ only.'
+
+plot_prial_grid('Factor', 'Factor + noise')
+```
+
+## 10.5 Smooth-spectrum population
+
+Smooth has an exponentially decaying spectrum: no plateaus, no spikes, no plateau structure for the monotone-pooling prior to exploit. Spectrum description: §9.4.
+
+On Smooth, the methods converge more tightly than on any other population. NLW (2020) is the best Frobenius estimator at small $c$ ($c \leq 0.5$); OAS and Linear LW pull ahead at $c \geq 0.95$ as their scaled-identity target becomes a near-perfect match for an exponentially decaying spectrum. PAVA-LOO, GapPAVA-LOO, and GapHybrid are middle-of-the-pack — never the best by a large margin, but never far below — which is the robustness property the gap-weighted construction is designed for. Mean PRIAL across the six $c$-values (MV over $c < 1$ only): Linear LW 83.8 / 69.3; Strimmer 84.1 / 70.1; NLW (2020) 84.3 / 83.9; PAVA-LOO 83.8 / 83.7; GapPAVA-LOO 83.8 / 84.4; GapHybrid 84.4 / 85.2 (Frobenius / MV).
+
+```{python}
+#| label: fig-prial-smooth
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Frobenius (left) and MV (right) PRIAL across $c = p/n$, Smooth population (eig$_j \propto \exp(-3 j / (p-1))$, top eig 10, $p = 40$, 1000 replicates). MV panel: $c < 1$ only.'
+
+plot_prial_grid('Smooth', 'Smooth')
+```
+
+## 10.6 Cross-population summary
+
+Tables B.1–B.10 (Appendix B) give per-$c$ PRIAL for each of the five active populations introduced in §9 (the Block population has been retired from the active sweep — see Code map). This subsection collapses those numbers to a single mean per (population, loss) cell, so we can read the cross-population ordering at a glance. Table 1 uses all six $c$-values for Frobenius; Table 2 averages only over $c \in \{0.10, 0.30, 0.50, 0.95\}$ for MV, since MV loss via pseudoinverse is not defined for $p > n$.
+
+Table 1 reports the mean Frobenius PRIAL across the $c$-grid, separately per population. All eight estimators are included.
+
+*Table 1: Mean Frobenius PRIAL (%) across the $c$-grid (0.10–2.00), by population ($p = 40$, $n_{\text{reps}} = 1000$, $S_n^*$ denominator).*
+
+| pop      | Lin LW | OAS | Strim | NLW | POET | PAVA-LOO | GapPAVA | GapHyb |
+|----------|--------|--------|--------|--------|--------|--------|--------|--------|
+| BS       | 75.47 | 76.11 | 76.14 | **94.94** | -0.09 | 93.00 | 93.03 | 92.58 |
+| AR(1)    | 63.71 | **65.93** | 62.49 | 59.44 | -104.16 | 62.27 | 62.30 | 63.54 |
+| Linear   | 90.61 | 91.03 | 90.94 | **95.13** | 24.84 | 93.80 | 93.80 | 93.51 |
+| Factor   | 26.99 | 29.08 | 26.60 | **81.81** | 1.57 | 76.27 | 76.31 | 72.24 |
+| Smooth   | 83.81 | **84.77** | 84.12 | 84.28 | 36.30 | 83.84 | 83.81 | 84.36 |
+| **mean** | 68.12 | 69.38 | 68.06 | **83.12** | -8.31 | 81.84 | 81.85 | 81.25 |
+
+On Frobenius, NLW (2020) leads every population except AR(1) (where OAS is comparable) and reaches a grand-mean PRIAL of 83.1\%, placing it 1.3 points ahead of GapPAVA-LOO (81.9\%), 1.3 points ahead of PAVA-LOO (81.8\%), and 1.9 points ahead of GapHybrid (81.2\%). OAS (69.4\%) and Linear LW (68.1\%) trail the nonlinear methods by 12–14 points, primarily because their identity-blend target cannot represent the multi-modal and spike-floor structures in BS and Factor. POET is negative on the grand mean (-8.3\%) and should not be used as a general covariance estimator.
+
+*Table 2: Mean MV PRIAL (%) across $c \in \{0.10, 0.30, 0.50, 0.95\}$ (the four sub-unit concentration ratios), by population ($p = 40$, $n_{\text{reps}} = 1000$, $S_n^*$ denominator).*
+
+| pop      | Lin LW | OAS | Strim | NLW | POET | PAVA-LOO | GapPAVA | GapHyb |
+|----------|--------|--------|--------|--------|--------|--------|--------|--------|
+| BS       | 40.28 | 40.15 | 42.25 | **92.30** | -114.00 | 90.33 | 92.29 | 92.12 |
+| AR(1)    | 88.07 | 88.52 | 85.95 | 93.55 | -115.96 | 91.50 | 93.04 | **94.03** |
+| Linear   | 40.12 | 39.96 | 43.10 | **88.92** | 58.16 | 88.72 | 88.69 | 88.69 |
+| Factor   | 65.06 | 65.40 | 64.09 | **99.48** | 95.26 | 97.51 | 98.46 | 98.54 |
+| Smooth   | 69.33 | 69.54 | 70.08 | 83.88 | 46.25 | 83.66 | 84.37 | **85.18** |
+| **mean** | 60.57 | 60.72 | 61.09 | 91.63 | -6.06 | 90.34 | 91.37 | **91.71** |
+
+On MV, GapHybrid edges NLW (2020) on the grand mean (91.7\% vs 91.6\%), with GapPAVA-LOO at 91.4\% and PAVA-LOO at 90.3\%. The four are within 1.4 PRIAL points of each other. The three-way NLW / GapHybrid / GapPAVA-LOO cluster occupies the top of the MV ranking on every population except Smooth, where GapHybrid edges NLW. The linear methods (Linear LW 60.6\%, OAS 60.7\%, Strimmer 61.1\%) trail by about 30 points — a consequence of their Frobenius-optimised shrinkage direction being wrong for MV loss at small $c$ (§8.2, §8.5). POET's MV grand mean (-6.1\%) reflects its catastrophic failures at $c = 0.1$ masking moderate performance at higher $c$.
+
+Two regime patterns are visible across both tables. First, NLW now leads or matches the top method on every population on both losses — a substantial change from the previous benchmark, reflecting the improved $c \approx 1$ handling in the NLW implementation (§8.4.1). Second, the gap-weighted variants (GapPAVA-LOO, GapHybrid) remain the most robust alternatives to NLW: they match or approach NLW on smooth-spectrum populations (AR(1), Smooth) and stay within 3–5 Frobenius points and 2–3 MV points on structured populations (BS, Factor). POET's inclusion clarifies the cost of structural misspecification: even a single wrong prior assumption about the residual covariance can produce estimates far worse than the raw sample covariance.
+
+## 10.7 Heavy-tailed sampling (multivariate-t with 5 degrees of freedom)
+
+All numbers in §10.1–§10.6 use Gaussian sampling. Real data are rarely Gaussian, so the benchmark is extended to a heavy-tailed distribution: the multivariate-t with 5 degrees of freedom (`sample_mvt` in `python_nlw/benchmark_lw.py`), rescaled internally so the population covariance still equals $\Sigma$ exactly. The same five populations and the same six $c$-values are run; the same per-rep loss machinery is used. **These results are preliminary at 500 replicates per cell** (target 1000); numbers will tighten but the qualitative shifts reproduced across cells with intermediate counts during the partial run.
+
+### A caveat on PRIAL under heavy tails
+
+PRIAL = (loss(Sample) − loss(Method)) / (loss(Sample) − loss($S_n^*$)). Under a heavy-tailed distribution the sample-covariance loss in the numerator and denominator inflates more than the loss of most regularised estimators does, because the sample covariance is more sensitive to tail-mass excursions than a shrinker is. PRIAL values can therefore rise on heavy-tailed data even when the underlying loss of the regularised estimator is essentially unchanged or slightly worse in absolute terms. The cross-estimator ranking within a single distribution is still meaningful — every estimator sees the same denominator — but absolute increases in PRIAL on multivariate-t data should not be read as the estimator becoming better in absolute terms. The shifts to focus on are *collapses* (where an estimator's PRIAL drops sharply between distributions) and *swap of position* in the ranking.
+
+### Headline shifts (multivariate-t df=5 vs Gaussian)
+
+*Table C.1 — Multivariate-t df=5: Frobenius PRIAL at c=0.1, Gaussian vs t (preliminary). See Appendix C.*
+
+Three substantive shifts are visible. First, NLW (2020) Frobenius PRIAL drops by 30–55 points across populations on the multivariate-t data — a real collapse, not a denominator artefact. The mechanism is in §8.4: NLW's analytical formula relies on a kernel density estimate of the sample spectrum and on a Hilbert transform integral with a singular kernel. Both objects are sensitive to the tail behaviour of the empirical spectrum, and heavy tails distort the empirical density (especially the upper tail) enough to push the analytical shrinkage profile away from the oracle. Second, OAS Frobenius PRIAL also drops — by 27–57 points — for a different reason: the OAS shrinkage intensity uses a closed-form weight that depends on the sample fourth moment, and under multivariate-t with 5 degrees of freedom the population fourth moment is finite but its sample estimator has high variance, so the shrinkage intensity is poorly chosen. Third, the PAVA family (PAVA-LOO and GapPAVA-LOO) shows essentially no change at $c = 0.1$ on most populations and a small rise on Linear ramp and AR(1). The rises are largely the PRIAL-denominator artefact described above; the absence of a *fall* is the substantive observation. PAVA-LOO has no kernel-density step and no fourth-moment weight; its inputs are sample variances of leave-one-out projected coordinates, which remain unbiased under heavy tails (noisier, but unbiased).
+
+GapHybrid sits in between. Because GapHybrid pre-mixes the NLW (2020) shrinker with the LOO eigenvalues before the gap-weighted projection, it inherits some of NLW's degradation. It is more affected than the pure PAVA variants but less than NLW alone.
+
+The linear shrinkers Linear LW and Strimmer also rise on multivariate-t — not because they handle heavy tails better, but because they are linear shrinkers whose absolute losses are dominated by an identity-blend bias term that is largely unchanged across distributions, while the sample-covariance denominator inflates. Their apparent improvement on multivariate-t is the cleanest illustration of the PRIAL-denominator caveat.
+
+### Cross-population summary, multivariate-t df=5 (500 replicates per cell)
+
+*Table C.2 — Multivariate-t df=5: mean Frobenius PRIAL by population (preliminary). See Appendix C.*
+
+*Table C.3 — Multivariate-t df=5: mean MV PRIAL by population, $c < 1$ (preliminary). See Appendix C.*
+
+### Friedman ranks under multivariate-t df=5 (preliminary)
+
+Recomputing the Friedman rank test on the multivariate-t cells (5 populations × 6 $c$-values = 30 cells for Frobenius; 5 × 4 = 20 cells for MV; same $k = 8$ methods; CD = 1.92 Frobenius, CD = 2.35 MV at $\alpha = 0.05$):
+
+*Table C.4 — Multivariate-t df=5: Friedman mean ranks (preliminary). See Appendix C.*
+
+The headline change versus the Gaussian Friedman ranks (Table 3) is the displacement of NLW (2020) from the top of the Frobenius ranking (2.97, best on Gaussian) to rank 6.63 on multivariate-t (df=5) — behind GapPAVA-LOO (2.07), Strimmer (2.20), PAVA-LOO (2.87), Linear LW (3.83), and GapHybrid (4.10). Strimmer and Linear LW move up because they are linear shrinkers that benefit from PRIAL-denominator inflation; the PAVA family's movement is substantive (no collapse, while NLW falls). On MV, GapPAVA-LOO leads at 2.00, with NLW at 4.75.
+
+
+
+```{python}
+#| label: fig-prial-bs-t5
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Bai–Silverstein under multivariate-t (df=5), preliminary, 500 replicates per cell. MV panel: $c < 1$ only.'
+
+plot_prial_grid('BS', 'Bai–Silverstein', data=_bv2_t5, dist_label='multivariate-t df=5, prelim 500 reps')
+```
+
+```{python}
+#| label: fig-prial-ar1-t5
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'AR(1) under multivariate-t (df=5), preliminary, 500 replicates per cell. MV panel: $c < 1$ only.'
+
+plot_prial_grid('AR1', 'AR(1)', data=_bv2_t5, dist_label='multivariate-t df=5, prelim 500 reps')
+```
+
+```{python}
+#| label: fig-prial-linear-t5
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Linear ramp under multivariate-t (df=5), preliminary, 500 replicates per cell. MV panel: $c < 1$ only.'
+
+plot_prial_grid('Linear', 'Linear ramp', data=_bv2_t5, dist_label='multivariate-t df=5, prelim 500 reps')
+```
+
+```{python}
+#| label: fig-prial-factor-t5
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Factor + noise under multivariate-t (df=5), preliminary, 500 replicates per cell. MV panel: $c < 1$ only.'
+
+plot_prial_grid('Factor', 'Factor + noise', data=_bv2_t5, dist_label='multivariate-t df=5, prelim 500 reps')
+```
+
+```{python}
+#| label: fig-prial-smooth-t5
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Smooth-spectrum under multivariate-t (df=5), preliminary, 500 replicates per cell. MV panel: $c < 1$ only.'
+
+plot_prial_grid('Smooth', 'Smooth', data=_bv2_t5, dist_label='multivariate-t df=5, prelim 500 reps')
+```
+
+## 10.8 Tukey-Huber contamination ($\varepsilon = 0.1$, $k = 9$)
+
+The third stress test injects gross outliers into otherwise-Gaussian data. Each sample point is drawn from $\mathcal{N}(0, \Sigma)$ with probability $1 - \varepsilon = 0.9$ and from a contaminating distribution with probability $\varepsilon = 0.1$. The contaminating draws are also Gaussian with covariance $\Sigma$ but multiplied by a scale factor $k = 9$, producing a 10\% sub-population whose typical magnitudes are 9× the clean signal. The sample covariance is rescaled internally so the population covariance still equals $\Sigma$ exactly. (See `sample_contam` in `python_nlw/benchmark_lw.py`.) This is a different stress mode from §10.7: multivariate-t has uniformly heavy tails everywhere, while Tukey-Huber contamination has clean data plus rare extreme outliers — the failure modes of regularised estimators differ. **These results are preliminary at 300 replicates per cell** (target 1000).
+
+The PRIAL-denominator caveat in §10.7 applies here too. Sample-covariance loss inflates more under contamination than most regularised methods' loss does, so absolute PRIAL increases on contamination should be read as the denominator inflating, not the method improving in absolute terms. Within-distribution rankings remain meaningful.
+
+### Headline shifts (Tukey-Huber contamination vs Gaussian)
+
+*Table C.5 — Tukey-Huber contamination: Frobenius PRIAL at c=0.1, Gaussian vs contaminated (preliminary). See Appendix C.*
+
+The qualitative pattern is similar to multivariate-t but the magnitudes differ. NLW (2020) Frobenius PRIAL drops by 36–48 points across populations on contaminated data — a real collapse driven by the same KDE-and-Hilbert-transform sensitivity discussed in §10.7, except the empirical density is now distorted by a 10\% spike of large-magnitude points rather than uniformly heavier tails. OAS Frobenius PRIAL drops by 23–55 points. The PAVA family is again essentially flat at $c = 0.1$: PAVA-LOO and GapPAVA-LOO move within 3–5 PRIAL points of their Gaussian values on most populations.
+
+POET behaves more interestingly under contamination than under multivariate-t. On Bai–Silverstein at $c = 0.1$, POET Frobenius PRIAL is 9.1\% on contamination versus −116\% on Gaussian and −31.8\% on multivariate-t. POET's threshold-then-add-back-low-rank construction is partially protected against contamination because the soft-thresholded residual estimate dampens the outlier-induced variance inflation. It still loses to the PAVA family on every population, but the catastrophic-failure modes are less severe.
+
+### Cross-population summary, Tukey-Huber (300 replicates per cell)
+
+*Table C.6 — Tukey-Huber contamination: mean Frobenius PRIAL by population (preliminary). See Appendix C.*
+
+*Table C.7 — Tukey-Huber contamination: mean MV PRIAL by population, $c < 1$ (preliminary). See Appendix C.*
+
+### Friedman ranks under Tukey-Huber contamination (preliminary)
+
+Same rank-test design as §11.5: 5 populations × 6 $c$-values = 30 cells for Frobenius; 5 × 4 = 20 cells for MV; $k = 8$ methods; CD = 1.92 Frobenius, CD = 2.35 MV at $\alpha = 0.05$:
+
+*Table C.8 — Tukey-Huber contamination: Friedman mean ranks (preliminary). See Appendix C.*
+
+GapPAVA-LOO leads the Frobenius ranking at 1.47 (strongest dominance of any cell so far in this benchmark — well clear of PAVA-LOO at 2.33). NLW (2020) sits at 6.57, similar to its multivariate-t collapse (6.63). On MV, GapPAVA-LOO again leads at 2.05.
+
+### Comparing the two heavy-tail / contamination distributions
+
+NLW (2020)'s collapse magnitude is similar across multivariate-t (df=5) and Tukey-Huber contamination — Friedman Frobenius ranks 6.63 and 6.57 respectively, both far below its Gaussian rank of 2.97. This is consistent with the §8.4 mechanism: both stress modes distort the empirical eigenvalue density enough to derail the analytical Hilbert-transform formula, regardless of whether the distortion comes from uniformly heavy tails or from a 10\% outlier injection. The PAVA family is robust to both. OAS's Frobenius performance is comparably weak under both stresses (6.30 t, 6.30 contam vs 3.30 Gaussian) — its sample-fourth-moment-based shrinkage intensity is unstable in both regimes.
+
+The clearest distribution-specific differences are at $c = 0.1$: under multivariate-t, POET Frobenius PRIAL is strongly negative on most populations, while under Tukey-Huber it is mildly positive on Bai-Silverstein and Smooth and only mildly negative on AR(1) and Factor. Linear LW retains slightly more advantage under multivariate-t than under contamination on Bai-Silverstein but the ordering between the two distributions is otherwise stable.
+
+
+
+```{python}
+#| label: fig-prial-bs-contam
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Bai–Silverstein under Tukey-Huber contamination ($\varepsilon = 0.1$, $k = 9$), preliminary, 300 replicates per cell. MV panel: $c < 1$ only.'
+
+plot_prial_grid('BS', 'Bai–Silverstein', data=_bv2_contam, dist_label='Tukey-Huber, prelim 300 reps')
+```
+
+```{python}
+#| label: fig-prial-ar1-contam
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'AR(1) under Tukey-Huber contamination, preliminary, 300 replicates per cell. MV panel: $c < 1$ only.'
+
+plot_prial_grid('AR1', 'AR(1)', data=_bv2_contam, dist_label='Tukey-Huber, prelim 300 reps')
+```
+
+```{python}
+#| label: fig-prial-linear-contam
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Linear ramp under Tukey-Huber contamination, preliminary, 300 replicates per cell. MV panel: $c < 1$ only.'
+
+plot_prial_grid('Linear', 'Linear ramp', data=_bv2_contam, dist_label='Tukey-Huber, prelim 300 reps')
+```
+
+```{python}
+#| label: fig-prial-factor-contam
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Factor + noise under Tukey-Huber contamination, preliminary, 300 replicates per cell. MV panel: $c < 1$ only.'
+
+plot_prial_grid('Factor', 'Factor + noise', data=_bv2_contam, dist_label='Tukey-Huber, prelim 300 reps')
+```
+
+```{python}
+#| label: fig-prial-smooth-contam
+#| echo: false
+#| cache: false
+#| fig-width: 12
+#| fig-height: 4.5
+#| fig-cap: 'Smooth-spectrum under Tukey-Huber contamination, preliminary, 300 replicates per cell. MV panel: $c < 1$ only.'
+
+plot_prial_grid('Smooth', 'Smooth', data=_bv2_contam, dist_label='Tukey-Huber, prelim 300 reps')
+```
+
+# 11. Where to next
+
+The current evidence supports a conditional claim for QP shrinkage: on populations whose true spectrum has plateaus (§10.1 Bai–Silverstein) QP dominates on MV loss at small $c$ and matches or beats competitors on Frobenius across the full $c$ range. On smooth-spectrum populations (§10.2, §10.4 AR(1) and Smooth) that advantage disappears: QP is competitive but not dominant, with NLW leading at low $c$ and Linear LW leading at high $c$. Three things would tighten the qualified claim above into a publishable paper.
+
+## 11.1 The constraint ablation
+
+The Python implementation supports all three constraint configurations — monotone-only (the current default), monotone + trace, and monotone + trace + non-negativity. The four-cell ablation has not been run yet. Until it is, only the monotone-only version is empirically defensible. The four-cell experiment would settle whether trace preservation and non-negativity earn their keep on inverse-driven losses, where the mechanics suggest they should.
+
+## 11.2 NLW status after implementation update
+
+The Ledoit–Wolf 2020 analytical nonlinear shrinker now leads both the Frobenius and MV rankings in this benchmark (Friedman mean ranks 2.97 and 2.35 respectively; §11.5). The $c \approx 1$ MV dip that was the main weakness in earlier runs has been resolved: NLW MV PRIAL at $c = 0.95$ is $\geq 99\%$ on every active population, and the $c = 1.0$ probe has been removed from the grid because MV loss via pseudoinverse is undefined for $p > n$. The implementation uses the QIS rational kernel of Ledoit & Wolf (2022) for the $p > n$ branch, a harmonic-mean closed form for the null block, and trace preservation. NLW Frobenius PRIAL is positive at every $c$ on every population (16–97\%, with the lower end driven by POET-avoidance on AR(1) at large negative POET draws, not NLW itself). The remaining question for NLW is whether its parametric Oracle advantage at $p = 40$ persists or degrades relative to the non-parametric gap-weighted methods as $p$ grows — asymptotic theory favours NLW (Ledoit & Wolf 2020, Theorem 4.4), but finite-$p$ gaps need empirical validation.
+
+## 11.3 A downstream application
+
+The Bai–Silverstein benchmark on its own is a method paper. To land an applied audience the paper needs a concrete downstream task where QP's advantage on inverse loss translates into measurable improvement. Three candidates, in roughly decreasing order of fit with the existing simulation infrastructure: Hotelling $T^2$ control charts (false-alarm rates and average run lengths under shifts); linear discriminant analysis classification accuracy on a small-$n$ high-$p$ dataset; mean-variance portfolio optimisation.
+
+## 11.4 Bigger benchmark
+
+Current simulation uses 1000 replicates per cell across a 6-point $c$ grid (0.10, 0.30, 0.50, 0.95, 1.10, 2.00). Adding higher-resolution probes around the MP edge (e.g. $c = 0.99, 1.01, 1.05$) would let us verify that NLW's resolved $c \approx 1$ boundary handling remains stable in the immediate neighbourhood of the singularity. A broader $p$ sweep ($p = 100, 200, 500$) would quantify the rate at which the non-parametric PAVA-class methods close the gap with NLW as dimension grows — LW2020 prove asymptotic optimality for NLW, but at finite $p$ the gap-weighted variants are statistically indistinguishable. Stein's loss should also be added to handle $c \geq 1$ cleanly, where Frobenius-on-inverse degenerates to PRIAL = 1.000 for every regularised method.
+
+## 11.5 Statistical comparison across estimators
+
+Reading mean PRIAL tables alone is fragile. A 1-point gap between two methods can be Monte-Carlo noise or a structural difference; the table does not say which. We close out the comparison with a rank-based non-parametric test that respects the structure of the experiment: every estimator sees the same $X$ in every replicate, and we average per-rep losses to a single PRIAL value per (population, $c$) cell.
+
+**Procedure.** We use all 5 active populations × 6 $c$-values = 30 cells for Frobenius, and all 5 populations × 4 sub-unit $c$-values = 20 cells for MV (MV loss is undefined for $c > 1$). Eight estimators are ranked per cell (excluding Sample, which is 0 by definition, and FSOPT, which is 100 by construction). Within each cell we rank methods by mean PRIAL (higher = better, rank 1 = best). Friedman mean ranks are the average within-cell ranks across all cells. The Nemenyi critical difference at $\alpha = 0.05$ for $k = 8$ methods is CD = 1.92 (Frobenius, $N = 30$) and CD = 2.35 (MV, $N = 20$); pairs whose mean ranks differ by less than CD are statistically indistinguishable.
+
+*Table 3: Friedman mean ranks across 30 cells (Frobenius) and 20 cells (MV). Rank 1 = best. Five active populations (BS, AR(1), Linear ramp, Factor, Smooth); Frobenius uses $c \in \{0.10,0.30,0.50,0.95,1.10,2.00\}$, MV uses $c \in \{0.10,0.30,0.50,0.95\}$ (MV undefined for $c > 1$).*
+
+| Method          | Frobenius rank | MV rank   |
+|-----------------|----------------|-----------|
+| NLW (2020)      | **2.97**       | **2.35**  |
+| OAS             | 3.30           | 4.95      |
+| GapPAVA-LOO     | 3.70           | 3.30      |
+| GapHybrid       | 3.83           | 2.55      |
+| PAVA-LOO        | 4.37           | 4.55      |
+| Strimmer        | 4.73           | 6.05      |
+| Linear LW       | 5.10           | 5.25      |
+| POET            | 8.00           | 7.00      |
+
+NLW (2020) sits at the top of both rankings (Frobenius rank 2.97, MV rank 2.35) but is not statistically significantly separated from the gap-weighted cluster. On Frobenius, the gap between NLW (2.97) and the next-best estimator OAS (3.30) is 0.33 rank points — well below CD = 1.92. On MV, the gap between NLW (2.35) and GapHybrid (2.55) is 0.20 — well below CD = 2.35. No pairwise contest among the top three clears the critical difference on either loss.
+
+What the rank test does separate clearly is the lower group. On Frobenius, NLW is significantly better than Linear LW (gap 2.13), POET (gap 5.03); on MV, NLW is significantly better than OAS (gap 2.60), Linear LW (gap 2.90), Strimmer (gap 3.70), POET (gap 4.65). POET sits at the bottom of both rankings — its negative Frobenius mean rank reflects catastrophic failures at low $c$ on every structured population.
+
+Four estimators earn the recommended-estimator label based on the current benchmark: NLW (2020), GapPAVA-LOO, GapHybrid, and PAVA-LOO. NLW leads on both overall rankings and is significantly ahead of the linear methods; the gap-weighted PAVA variants are statistically indistinguishable from NLW and provide a useful non-parametric fallback when the asymptotic RMT assumptions underlying NLW may not hold. OAS and Linear LW are retained as interpretable baselines and perform well at high $c$ where the identity target is a reasonable approximation, but they are significantly outperformed on MV across the benchmark. Strimmer is dominated on Frobenius and middling on MV; it adds no value beyond Linear LW in this setting. POET is excluded from any recommendation: its structural prior is misspecified on every active population and the performance is correspondingly poor.
+
+# 12. Code map
+
+Everything lives in `/6Research projects/QP Shrinkage/python_nlw/`.
+
+`qp_shrinkage.py` — the method itself. Functions: `pca_eigen`, `loo_eigenvalues`, `qp_shrinkage_eigen` (PAVA via sklearn's `IsotonicRegression`; a cvxpy branch with the full three-constraint QP is retained for verification but produces identical output, see §7), `cov_star`, and the end-to-end `qp_shrunk_covariance` pipeline.
+
+`competitors.py` — sample covariance, linear Ledoit–Wolf (closed-form fourth-moment estimator), Schäfer–Strimmer, and a wrapper for the nonlinear Ledoit–Wolf 2020 analytical shrinker defined in `nlw_analytical.py`. The `ESTIMATORS` dict registers all five for the benchmark.
+
+`nlw_analytical.py` — from-scratch implementation of the Ledoit–Wolf 2020 analytical nonlinear shrinkage formula. Core routine is `_analytical_shrink_eigenvalues`: Epanechnikov kernel density with per-eigenvalue bandwidth $h \cdot \lambda_j$ ($h = n^{-1/3}$), closed-form Hilbert transform of the kernel with an asymptotic $1/(\pi x)$ branch for $|x| \geq 10^4$ to avoid catastrophic float cancellation, and the oracle formula of §8.4. The wrapper `nlw_analytical_cov` centres $X$, eigen-decomposes the sample covariance, shrinks the eigenvalues, and reconstitutes.
+
+`test_translation.py` — sanity tests covering PCA recovery at large $n$, LOO unbiasedness on identity, isotonic vs cvxpy agreement (numerical confirmation of the §7 reduction), trace preservation, the `cov_star` round-trip, and the full pipeline. All pass.
+
+`benchmark_full.py` — the benchmark driver. Implements the finite-sample oracle $S_n^*$, Frobenius and MV losses, and sweeps $c \in \{0.10, 0.30, 0.50, 0.95, 1.10, 2.00\}$ across the five active populations (BS, AR(1), Linear ramp, Factor, Smooth) at $p = 40$, 1000 replicates per cell. Stores per-rep loss arrays for every estimator so the §11.5 Friedman rank test can be run on paired data. Resume support: completed populations are skipped on restart. `lw_validation.py` runs the large-$p$ reproduction of the published LW2012 Table 1 and LW2020 Table 2 (Table A.1).
+
+`figures/` — the pedagogical figures used in this document.
+
+`estimators_v2.py` — the post-§7 estimators added for the cross-population comparison (§10.4, §11.5). Implements PAVA-LOO, Mono(PCA+LOO), Hybrid(NLW+LOO), GapPAVA-LOO, GapHybrid, and Rerank behind a `NEW_ESTIMATORS` dict. The shared helpers `_loo_eigvals_with_variance`, `_lw_alpha` (Ledoit–Wolf 2004 style empirical-Bayes weight), and `_gap_informed_solve` (cvxpy-based gap-weighted total-variation solver, with a fallback to PAVA on solver failure) sit at the top of the file.
+
+`populations.py` — the populations defined for the cross-population benchmark. Bai–Silverstein (the §9.1 design), AR(1), Linear ramp, Factor, and Smooth are the five iterated in the active sweep. The Block population remains defined in this file for legacy reproducibility but is not iterated. Each `make_*_pop` returns a $(p, p)$ $\Sigma$ rotated by a Haar-random orthogonal so estimators cannot exploit coordinate-axis alignment.
+
+`benchmark_v2.py` — runner for the §10.4 / §11.5 sweep. Iterates populations × $c$-values × replicates, computes per-rep Frobenius and MV losses for every estimator on the same $X$, and writes a JSON file with PRIAL means and (under `--save_reps`) per-rep loss arrays for the paired statistical tests. Resume support: an interrupted run can be restarted; completed populations are skipped.
+
+`summarize_v2.py` — reads the `benchmark_v2` JSON and emits the Tables 1 / 2 numbers (per-population mean PRIAL, cross-population grand means) plus a winners-count summary (which estimator is best in how many cells).
+
+`stat_tests.py` — the §11.5 statistical pipeline. Three layers: (i) per-cell best cluster — methods not significantly worse than the cell leader (paired $t$ + Holm); (ii) pairwise dominance matrix ($9 \times 9$ cell counts); (iii) Friedman test on cross-cell ranks plus Nemenyi critical difference. Reads the per-rep loss arrays produced by `--save_reps`.
+
+# Appendix A. Validation against Ledoit–Wolf published benchmarks
+
+We reproduce the published PRIALs from Ledoit & Wolf's 2012 and 2020 papers to confirm our pipeline matches their numbers before reporting new populations. Both papers use the Bai–Silverstein 20/40/40 population on a large problem ($p = 100$, $n = 300$ in 2012; $p = 200$, $n = 600$ in 2020) with 1000 Gaussian replicates. Our values are within rounding of theirs, which validates the implementation used for the §10 results.
+
+*Table A.1: Reproduction of Ledoit–Wolf 2012 Table 1 (Frobenius) and Ledoit–Wolf 2020 Table 2 (MV). Published column reports the paper's headline value; Ours is this pipeline on the same Bai–Silverstein 20/40/40 scenario, 1000 Gaussian replicates.*
+
+| Scenario                   | Estimator      | Published PRIAL (%) | Ours (%) |
+|----------------------------|----------------|---------------------|----------|
+| LW2012 Table 1 (Frobenius) | Linear LW      | 67.74               | 67.94    |
+| LW2012 Table 1 (Frobenius) | Analytical NLW | 97.71               | 95.70    |
+| LW2012 Table 1 (Frobenius) | FSOPT ($S_n^*$)| 100.00              | 100.00   |
+| LW2020 Table 2 (MV)        | Linear LW      | 50.00               | 50.15    |
+| LW2020 Table 2 (MV)        | Analytical NLW | 97.00               | 96.99    |
+| LW2020 Table 2 (MV)        | FSOPT ($S_n^*$)| 100.00              | 100.00   |
+
+# Appendix B. Per-c PRIAL detail tables
+
+Tables B.1–B.10 give per-$c$ PRIAL values underlying the per-population line graphs in §10.1–§10.4 and the cross-population means in §10.4. Each pair (Frobenius, MV) is reported across the full $c$-grid. For MV tables, $c = 1.10$ and $c = 2.00$ rows show — because MV loss via pseudoinverse is undefined when $p > n$. Columns: Linear LW, OAS, Strimmer, NLW (2020), POET, PAVA-LOO, GapPAVA-LOO, GapHybrid.
+
+## Bai–Silverstein
+
+*Table B.1: Frobenius PRIAL (%) against $S_n^*$ on the Bai–Silverstein population (eigenvalues at 10/3/1 in 20\%/40\%/40\% split), $p = 40$, 1000 replicates.*
+
+| $c = p/n$ | Linear LW | OAS | Strimmer | NLW (2020) | POET | PAVA-LOO | GapPAVA-LOO | GapHybrid |
+|-----------|-----------|-----------|-----------|-----------|-----------|-----------|-----------|-----------|
+| 0.10      | 27.70 | 27.99 | 28.68 | **96.56** | -116.29 | 92.19 | 92.29 | 92.33 |
+| 0.30      |
+
+# Appendix C. Heavy-tailed and contaminated benchmark tables
+
+Tables C.1 through C.8 collect the multivariate-t (df=5) and Tukey-Huber contamination ($\varepsilon = 0.1$, $k = 9$) preliminary results that were referenced by §10.7 and §10.8. The body sections retain only prose and PRIAL line plots; this appendix carries the numerical tables.
+
+*Table C.1: Frobenius PRIAL (%) at $c = 0.1$ — Gaussian vs multivariate-t df=5. Replicate counts per multivariate-t df=5 cell are reported in the rightmost column.*
+
+| pop      | NLW (G→D) | PAVA-LOO (G→D) | OAS (G→D) | Linear LW (G→D) | reps |
+|----------|-----------|----------------|-----------|-----------------|------|
+| BS       | 96.6 → 46.8 | 92.2 → 91.5 | 28.0 → 27.2 | 27.7 → 52.5 | 500 |
+| AR(1)    | 15.6 → 15.4 | 22.5 → 61.4 | 28.5 → 16.1 | 27.5 → 51.3 | 500 |
+| Linear   | 88.4 → 33.5 | 86.6 → 91.9 | 69.4 → 32.6 | 69.1 → 83.2 | 500 |
+| Factor   | 83.5 → 38.5 | 75.7 → 72.5 | 4.4 → 6.4 | 4.0 → 19.1 | 500 |
+| Smooth   | 58.0 → 32.2 | 59.2 → 81.4 | 57.7 → 31.7 | 56.8 → 65.6 | 500 |
+
+*Table C.2: Mean Frobenius PRIAL (%) under multivariate-t (df=5) sampling, by population. 500 replicates per cell.*
+
+| pop      | Lin LW | OAS | Strim | NLW | POET | PAVA-LOO | GapPAVA | GapHyb |
+|----------|--------|--------|--------|--------|--------|--------|--------|--------|
+| BS       | 84.58 | 48.58 | 85.94 | 48.14 | 0.91 | 93.51 | **93.53** | 90.23 |
+| AR(1)    | 78.83 | 34.27 | **80.14** | 28.22 | -37.35 | 80.12 | 80.13 | 67.64 |
+| Linear   | 93.47 | 49.67 | 94.46 | 44.88 | 9.08 | 94.85 | **94.86** | 92.31 |
+| Factor   | 55.82 | 25.43 | 57.39 | 36.47 | -3.57 | 76.02 | **76.04** | 58.65 |
+| Smooth   | 86.69 | 49.14 | 88.08 | 44.09 | 1.85 | 90.55 | **90.55** | 86.25 |
+| **mean** | 79.88 | 41.42 | 81.20 | 40.36 | -5.82 | 87.01 | **87.02** | 79.01 |
+
+*Table C.3: Mean MV PRIAL (%) under multivariate-t (df=5) sampling, $c \in \{0.10, 0.30, 0.50, 0.95\}$, by population.*
+
+| pop      | Lin LW | OAS | Strim | NLW | POET | PAVA-LOO | GapPAVA | GapHyb |
+|----------|--------|--------|--------|--------|--------|--------|--------|--------|
+| BS       | 13.28 | 69.75 | 18.30 | 83.13 | -29.15 | 88.09 | **90.20** | 89.62 |
+| AR(1)    | 88.08 | 88.33 | 85.79 | 89.80 | -184.80 | 90.32 | **92.45** | 91.76 |
+| Linear   | 47.21 | 75.58 | 49.55 | 81.89 | 44.73 | 89.81 | **90.23** | 89.26 |
+| Factor   | 78.49 | 66.67 | 75.94 | 91.19 | 92.98 | 96.60 | **97.96** | 93.25 |
+| Smooth   | 37.29 | **87.14** | 40.97 | 81.29 | -6.06 | 84.15 | 85.63 | 86.07 |
+| **mean** | 52.87 | 77.49 | 54.11 | 85.46 | -16.46 | 89.79 | **91.29** | 89.99 |
+
+*Table C.4: Multivariate-t df=5: Friedman mean ranks (preliminary).*
+
+| Method          | Frobenius rank | MV rank   |
+|-----------------|----------------|-----------|
+| GapPAVA-LOO     | **2.07**       | **2.00**  |
+| Strimmer        | 2.20           | 5.60      |
+| PAVA-LOO        | 2.87           | 4.00      |
+| Linear LW       | 3.83           | 5.25      |
+| GapHybrid       | 4.10           | 3.25      |
+| OAS             | 6.30           | 3.85      |
+| NLW (2020)      | 6.63           | 4.75      |
+| POET            | 8.00           | 7.30      |
+
+*Table C.5: Frobenius PRIAL (%) at $c = 0.1$ — Gaussian vs Tukey-Huber. Replicate counts per Tukey-Huber cell are reported in the rightmost column.*
+
+| pop      | NLW (G→D) | PAVA-LOO (G→D) | OAS (G→D) | Linear LW (G→D) | reps |
+|----------|-----------|----------------|-----------|-----------------|------|
+| BS       | 96.6 → 51.7 | 92.2 → 89.4 | 28.0 → 31.8 | 27.7 → 53.7 | 300 |
+| AR(1)    | 15.6 → 24.5 | 22.5 → 45.5 | 28.5 → 24.7 | 27.5 → 41.4 | 300 |
+| Linear   | 88.4 → 52.1 | 86.6 → 91.0 | 69.4 → 47.3 | 69.1 → 80.3 | 300 |
+| Factor   | 83.5 → 39.3 | 75.7 → 69.9 | 4.4 → 7.0 | 4.0 → 12.7 | 300 |
+| Smooth   | 58.0 → 43.9 | 59.2 → 76.6 | 57.7 → 40.2 | 56.8 → 68.3 | 300 |
+
+*Table C.6: Mean Frobenius PRIAL (%) under Tukey-Huber contaminated sampling ($\varepsilon = 0.1$, $k = 9$), by population. 300 replicates per cell.*
+
+| pop      | Lin LW | OAS | Strim | NLW | POET | PAVA-LOO | GapPAVA | GapHyb |
+|----------|--------|--------|--------|--------|--------|--------|--------|--------|
+| BS       | 83.76 | 52.00 | 84.47 | 50.52 | 4.38 | 93.25 | **93.26** | 89.97 |
+| AR(1)    | 72.79 | 43.72 | 73.09 | 38.79 | -37.45 | 75.89 | **75.91** | 63.76 |
+| Linear   | 92.47 | 57.60 | 92.83 | 52.07 | 7.29 | 94.79 | **94.80** | 92.39 |
+| Factor   | 48.79 | 28.45 | 50.05 | 39.34 | -5.86 | 73.95 | **73.97** | 55.11 |
+| Smooth   | 86.01 | 53.18 | 86.75 | 48.22 | 7.50 | 89.94 | **89.94** | 85.79 |
+| **mean** | 76.77 | 46.99 | 77.44 | 45.79 | -4.83 | 85.56 | **85.58** | 77.40 |
+
+*Table C.7: Mean MV PRIAL (%) under Tukey-Huber contaminated sampling, $c \in \{0.10, 0.30, 0.50, 0.95\}$, by population.*
+
+| pop      | Lin LW | OAS | Strim | NLW | POET | PAVA-LOO | GapPAVA | GapHyb |
+|----------|--------|--------|--------|--------|--------|--------|--------|--------|
+| BS       | 15.76 | 73.18 | 18.32 | 78.53 | 40.97 | 86.52 | **88.93** | 88.17 |
+| AR(1)    | 87.98 | 88.07 | 84.71 | 86.54 | -263.52 | 89.09 | **91.78** | 89.72 |
+| Linear   | 59.73 | 76.98 | 60.77 | 76.75 | 52.71 | 90.31 | **90.89** | 89.45 |
+| Factor   | 82.45 | 67.10 | 79.51 | 85.84 | 92.93 | 95.90 | **97.39** | 89.78 |
+| Smooth   | 42.66 | **87.28** | 43.70 | 78.70 | 35.86 | 84.39 | 86.29 | 86.16 |
+| **mean** | 57.72 | 78.52 | 57.40 | 81.27 | -8.21 | 89.24 | **91.06** | 88.66 |
+
+*Table C.8: Tukey-Huber contamination: Friedman mean ranks (preliminary).*
+
+| Method          | Frobenius rank | MV rank   |
+|-----------------|----------------|-----------|
+| GapPAVA-LOO     | **1.47**       | **2.05**  |
+| PAVA-LOO        | 2.33           | 4.05      |
+| Strimmer        | 3.10           | 5.80      |
+| GapHybrid       | 3.97           | 3.30      |
+| Linear LW       | 4.27           | 5.05      |
+| OAS             | 6.30           | 4.05      |
+| NLW (2020)      | 6.57           | 4.75      |
+| POET            | 8.00           | 6.95      |

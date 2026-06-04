@@ -1,0 +1,24 @@
+{
+  "pop": "BS",
+  "c": 0.1,
+  "df": 5,
+  "p": 40,
+  "n": 400,
+  "n_reps": 100,
+  "mean_fr": {
+    "StabPAVA-LOO": 2.5910570288061536,
+    "StabGapPAVA-LOO": 2.613772883813867
+  },
+  "mean_mv": {
+    "StabPAVA-LOO": 0.009059233125326539,
+    "StabGapPAVA-LOO": 0.009047162860883392
+  },
+  "prial_fr": {
+    "StabPAVA-LOO": 93.21199870729423,
+    "StabGapPAVA-LOO": 92.84330756052164
+  },
+  "prial_mv": {
+    "StabPAVA-LOO": 84.15207000899933,
+    "StabGapPAVA-LOO": 84.43492170298622
+  }
+}

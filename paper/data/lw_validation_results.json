@@ -1,0 +1,58 @@
+{
+  "lw2012_table1": {
+    "label": "LW2012 Table 1",
+    "p": 100,
+    "n": 300,
+    "reps": 1000,
+    "avg_losses": {
+      "fr_Sample": 9.869769724001625,
+      "mv_Sample": 1.36571958891611,
+      "fr_Linear": 5.902852982665748,
+      "mv_Linear": 1.0515858534971558,
+      "fr_Analytical": 4.282170464593037,
+      "mv_Analytical": 0.7768582162952802,
+      "fr_FSOPT": 4.0312963981504595,
+      "mv_FSOPT": 0.740905459929481
+    },
+    "prial_fr": {
+      "Sample": 0.0,
+      "Linear": 67.94441834257344,
+      "Analytical": 95.70308790601517,
+      "FSOPT": 100.0
+    },
+    "prial_mv": {
+      "Sample": 0.0,
+      "Linear": 50.276349532690645,
+      "Analytical": 94.24584773329148,
+      "FSOPT": 100.0
+    }
+  },
+  "lw2020_table2": {
+    "label": "LW2020 Table 2",
+    "p": 200,
+    "n": 600,
+    "reps": 1000,
+    "avg_losses": {
+      "fr_Sample": 9.79167521233287,
+      "mv_Sample": 1.3533197271484916,
+      "fr_Linear": 5.866670795972497,
+      "mv_Linear": 1.0469748629005875,
+      "fr_Analytical": 4.152094075797725,
+      "mv_Analytical": 0.7608853220103275,
+      "fr_FSOPT": 4.0240705145530296,
+      "mv_FSOPT": 0.742515086048611
+    },
+    "prial_fr": {
+      "Sample": 0.0,
+      "Linear": 68.05259066855344,
+      "Analytical": 97.78029931049232,
+      "FSOPT": 100.0
+    },
+    "prial_mv": {
+      "Sample": 0.0,
+      "Linear": 50.15431181011765,
+      "Analytical": 96.99245311420079,
+      "FSOPT": 100.0
+    }
+  }
+}

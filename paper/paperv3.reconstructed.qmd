@@ -1,0 +1,1798 @@
+---
+title: "Robust Eigenvalue Shrinkage via Leave-One-Out Cross-Validation and Isotonic Regression"
+author:
+  - name: "Matt D. M. Pawley"
+    email: "matt.pawley@aut.ac.nz"
+    affiliations:
+      - name: "Auckland University of Technology"
+  - name: "Cameron Walker"
+    affiliations:
+      - name: "University of Auckland"
+  - name: "Michael O'Sullivan"
+    affiliations:
+      - name: "University of Auckland"
+date: today
+abstract: |
+  We propose a family of rotation-equivariant covariance estimators built on
+  leave-one-out (LOO) cross-validated eigenvalues. For each eigendirection
+  of the leave-one-out sample covariance, the LOO eigenvalue averages the
+  squared projection of the held-out observation onto that direction. This
+  quantity estimates the population variance along the LOO eigendirection
+  without distributional assumptions beyond finite second moments. The
+  resulting sequence is trace-preserving but high-variance. Applying the
+  pool-adjacent-violators algorithm (PAVA) produces a monotone,
+  non-negative, trace-preserving shrinkage vector; we prove this is the
+  exact solution of a constrained quadratic program, so a single PAVA call
+  replaces the full optimisation. A gap-weighted extension (GapPAVA-LOO)
+  uses LOO eigengaps to modulate pooling strength.
+  Empirically, the LOO-based estimators maintain stable performance under
+  heavy-tailed and contaminated sampling where NLW degrades. We evaluate
+  all estimators across five covariance populations, six concentration
+  ratios $c = p/n$, and three sampling distributions (Gaussian,
+  multivariate-$t$ with $\nu = 5$, and Tukey--Huber contamination).
+  An anchored variant (GapHybrid) that mixes the LOO target with the
+  analytic NLW eigenvalues is additionally examined in the supplement.
+keywords:
+  - covariance estimation
+  - high-dimensional statistics
+  - shrinkage
+  - rotation equivariance
+  - leave-one-out cross-validation
+  - isotonic regression
+  - robustness
+format:
+  pdf:
+    documentclass: article
+    classoption: [twoside, 11pt]
+    papersize: letter
+    geometry:
+      margin=1in
+    keep-tex: true
+    cite-method: natbib
+    number-sections: true
+    toc: false
+    fig-pos: "t"
+    include-in-header:
+      text: |
+        \usepackage{amsmath, amssymb, amsthm}
+        \usepackage{booktabs}
+        \usepackage{float}
+        \usepackage{algorithm}
+        \usepackage{algpseudocode}
+        \DeclareMathOperator{\trace}{tr}
+        \DeclareMathOperator{\diag}{diag}
+        \DeclareMathOperator*{\argmin}{arg\,min}
+        \newcommand{\Sn}{S^{*}_{n}}
+        \newcommand{\R}{\mathbb{R}}
+        \newcommand{\E}{\mathbb{E}}
+        \newcommand{\PRIAL}{\mathrm{PRIAL}}
+        \theoremstyle{plain}
+bibliography: paper.bib
+crossref:
+  fig-prefix: Figure
+  tbl-prefix: Table
+  eq-prefix: Equation
+execute:
+  echo: false
+  warning: false
+  message: false
+  cache: false
+jupyter: python3
+---
+
+```{python}
+#| label: setup
+#| include: false
+
+# ---------------------------------------------------------------------------
+# Setup: load benchmark + eigenspectrum JSONs for all three distributions.
+# ---------------------------------------------------------------------------
+from __future__ import annotations
+import json
+from pathlib import Path
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from IPython.display import Markdown
+
+HERE = Path.cwd()
+DATA = HERE / "data"
+FIG = HERE / "figures"
+FIG.mkdir(exist_ok=True)
+
+P_BENCH = 40
+
+# ---- Benchmark JSONs (three distributions) ----
+DISTS = {
+    "gaussian": "benchmark_v2_full.json",
+    "t5": "benchmark_v2_t5.json",
+    "contam": "benchmark_v2_contam.json",
+}
+DIST_LABELS = {
+    "gaussian": "Gaussian",
+    "t5": r"Multivariate-$t$ ($\nu=5$)",
+    "contam": r"Tukey--Huber ($\varepsilon=0.1$, $k=9$)",
+}
+BENCH = {}
+for dist_key, fname in DISTS.items():
+    fp = DATA / fname
+    if fp.exists():
+        with open(fp) as f:
+            BENCH[dist_key] = json.load(f)
+    else:
+        BENCH[dist_key] = None
+
+# ---- Eigenspectrum JSONs ----
+EIG_FILES = {
+    "gaussian": "eigenspectrum_gaussian.json",
+    "t5": "eigenspectrum_t5.json",
+    "contam": "eigenspectrum_contam.json",
+}
+EIGDATA = {}
+for dist_key, fname in EIG_FILES.items():
+    fp = DATA / fname
+    if fp.exists():
+        with open(fp) as f:
+            EIGDATA[dist_key] = json.load(f)
+    else:
+        EIGDATA[dist_key] = None
+
+# ---- LW validation ----
+lw_val_path = DATA / "lw_validation_results.json"
+if lw_val_path.exists():
+    with open(lw_val_path) as f:
+        VALIDATION = json.load(f)
+else:
+    VALIDATION = None
+
+C_VALUES = BENCH["gaussian"]["BS"]["c_values"] if BENCH["gaussian"] else [0.1, 0.3, 0.5, 0.95, 1.1, 2.0]
+
+# Paper 1 estimator lists
+ESTIMATORS_CORE = ["PAVA-LOO", "GapPAVA-LOO"]
+ESTIMATORS_ABLATION = ["GapHybrid"]  # Supplement only
+ESTIMATORS_ALL = [
+    "Sample", "Linear LW", "OAS", "Strimmer", "NLW (2020)", "POET",
+    "Tyler-LW", "PAVA-LOO", "GapPAVA-LOO", "FSOPT",
+]
+CONSTANT_COLS = ("Sample", "FSOPT")
+
+POPULATIONS = ["BS", "AR1", "Linear", "Factor", "Smooth"]
+POP_LABELS = {
+    "BS": "Bai--Silverstein", "AR1": "AR(1)", "Linear": "Linear ramp",
+    "Factor": "Factor + noise", "Smooth": "Smooth",
+}
+
+# ---------------------------------------------------------------------------
+# B&W-safe markers and line styles for print readability
+# ---------------------------------------------------------------------------
+_MARKERS = {
+    "NLW (2020)": "o",    "Linear LW": "s",    "OAS": "^",
+    "Strimmer": "v",      "POET": "P",
+    "PAVA-LOO": "D",      "GapPAVA-LOO": "*",   "GapHybrid": "X",
+}
+_LINESTYLES = {
+    "NLW (2020)": "-",    "Linear LW": "--",    "OAS": "--",
+    "Strimmer": "--",     "POET": "--",
+    "PAVA-LOO": "-",      "GapPAVA-LOO": "-",   "GapHybrid": ":",
+}
+
+# ---------------------------------------------------------------------------
+# Helper functions
+# ---------------------------------------------------------------------------
+def prial_table(pop, loss, dist="gaussian"):
+    """Wide table: one row per c, one column per estimator."""
+    bench = BENCH.get(dist)
+    if bench is None or pop not in bench:
+        return pd.DataFrame()
+    key = "prial_fr" if loss == "fr" else "prial_mv"
+    raw = bench[pop][key]
+    cvals = bench[pop].get("c_values", C_VALUES)
+    rows = []
+    for c in cvals:
+        row = {"c": c}
+        for est in ESTIMATORS_ALL:
+            row[est] = raw.get(str(c), {}).get(est, np.nan)
+        rows.append(row)
+    df = pd.DataFrame(rows)
+    return df.dropna(axis=1, how="all")
+
+
+def display_table(df):
+    drop = [c for c in CONSTANT_COLS if c in df.columns]
+    out = df.drop(columns=drop)
+    return Markdown(out.to_markdown(index=False, floatfmt=".1f"))
+
+
+def prial_plot(pop, loss, dist="gaussian", ax=None):
+    if ax is None:
+        _, ax = plt.subplots(figsize=(6.0, 3.5))
+    df = prial_table(pop, loss, dist)
+    if df.empty:
+        ax.text(0.5, 0.5, "Data not available", ha="center", va="center",
+                transform=ax.transAxes)
+        return ax
+    for est in df.columns:
+        if est in ("c",) + CONSTANT_COLS:
+            continue
+        mkr = _MARKERS.get(est, "o")
+        ls  = _LINESTYLES.get(est, "-")
+        ax.plot(df["c"], df[est], marker=mkr, markersize=5,
+                linewidth=1.2, linestyle=ls, label=est)
+    ax.axhline(100, color="black", linestyle=":", linewidth=0.8)
+    ax.set_xlabel(r"$c = p/n$")
+    ax.set_ylabel(r"PRIAL vs $S^*_n$ (\%)")
+    dist_label = DIST_LABELS.get(dist, dist)
+    ax.set_title("%s -- %s (%s)" % (
+        POP_LABELS.get(pop, pop),
+        "Frobenius" if loss == "fr" else "MV",
+        dist_label))
+    ax.grid(True, alpha=0.3)
+    ax.legend(loc="best", fontsize=7, ncol=2)
+    return ax
+
+
+def eigenspectrum_panel(dist, pops=None, c_val=0.5,
+                        estimators=None, ax=None):
+    """Plot mean shrinkage eigenvalues against the population spectrum."""
+    eig = EIGDATA.get(dist)
+    if eig is None:
+        if ax is not None:
+            ax.text(0.5, 0.5, f"No eigenspectrum data for {dist}",
+                    ha="center", va="center", transform=ax.transAxes)
+        return ax
+    if pops is None:
+        pops = ["BS", "AR1"]
+    if estimators is None:
+        estimators = ["NLW (2020)", "PAVA-LOO", "GapPAVA-LOO"]
+    c_str = str(c_val)
+    spec = eig.get("spectra", {}).get(c_str, {})
+
+    n_pops = len(pops)
+    if ax is None:
+        fig, axes = plt.subplots(1, n_pops, figsize=(5.5 * n_pops, 4.0))
+        if n_pops == 1:
+            axes = [axes]
+    else:
+        axes = [ax] if n_pops == 1 else ax
+
+    def _eig_vals(entry):
+        """Extract plottable array: entry may be a list or {mean, p025, p975} dict."""
+        if isinstance(entry, dict):
+            return entry.get("mean", [])
+        return entry
+
+    for i, pop in enumerate(pops):
+        a = axes[i]
+        pdata = spec.get(pop, {})
+        if not pdata:
+            a.text(0.5, 0.5, f"No data for {pop}", ha="center",
+                   va="center", transform=a.transAxes)
+            continue
+        pop_vals = _eig_vals(pdata.get("population", []))
+        js = np.arange(1, len(pop_vals) + 1)
+        if pop in ("BS", "Factor"):
+            a.step(js, pop_vals, where="mid", color="black",
+                   linewidth=2.0, label="Population", zorder=5)
+        else:
+            a.plot(js, pop_vals, color="black",
+                   linewidth=2.0, label="Population", zorder=5)
+        if "sample" in pdata:
+            a.plot(js, _eig_vals(pdata["sample"]), color="gray", alpha=0.5,
+                   linewidth=1.0, linestyle="--", label="Sample mean")
+        for est in estimators:
+            if est not in pdata:
+                continue
+            mkr = _MARKERS.get(est, "o")
+            ls  = _LINESTYLES.get(est, "-")
+            a.plot(js, _eig_vals(pdata[est]), marker=mkr, markersize=4,
+                   linewidth=1.0, linestyle=ls, label=est,
+                   markevery=max(1, len(js) // 10))
+        a.set_xlabel("Eigenvalue index $j$")
+        a.set_ylabel("Eigenvalue")
+        dist_label = DIST_LABELS.get(dist, dist)
+        a.set_title(f"{POP_LABELS.get(pop, pop)} — {dist_label}, $c = {c_val}$")
+        a.legend(fontsize=7, loc="best")
+        a.grid(True, alpha=0.3)
+    return axes
+
+
+def grand_mean_prial(dist, loss="fr"):
+    """Grand-mean PRIAL across populations and c-values for a given distribution."""
+    bench = BENCH.get(dist)
+    if bench is None:
+        return {}
+    key = "prial_fr" if loss == "fr" else "prial_mv"
+    totals = {}
+    counts = {}
+    for pop in POPULATIONS:
+        if pop not in bench:
+            continue
+        raw = bench[pop][key]
+        for c_str, row in raw.items():
+            for est, v in row.items():
+                if isinstance(v, (int, float)) and est not in CONSTANT_COLS:
+                    totals[est] = totals.get(est, 0.0) + v
+                    counts[est] = counts.get(est, 0) + 1
+    return {est: totals[est] / counts[est] for est in totals if counts[est] > 0}
+```
+
+
+# Introduction {#sec-intro}
+
+Estimating a covariance matrix from data is a fundamental problem in
+multivariate statistics. Given $n$ observations of $p$ variables, the
+sample covariance matrix is the classical estimator, but its quality
+degrades as the ratio $c = p/n$ grows. In the high-dimensional regime
+where $p$ is comparable to or larger than $n$, the eigenvalues of the
+sample covariance are systematically distorted: the largest eigenvalues
+are inflated and the smallest are deflated relative to their population
+counterparts. This phenomenon, characterised by the Marchenko--Pastur
+law [@marchenko1967distribution; @bai2010spectral], means that the sample
+covariance matrix is a poor estimator of the population covariance even
+when it is invertible.
+
+Shrinkage estimators address this distortion by pulling the sample
+eigenvalues toward a structured target. A natural class of such
+estimators are those that are rotation-equivariant: they retain the
+eigenvectors of the sample covariance and modify only the eigenvalues.
+This class includes linear shrinkage [@ledoit2004wellconditioned;
+@chen2010shrinkage], which interpolates between the sample covariance and
+a scalar multiple of the identity, and the analytic nonlinear shrinkage
+(NLW) estimator of @ledoit2020analytical, which applies an optimal
+pointwise transformation to each eigenvalue derived from the
+Marchenko--Pastur limit of the sample spectral distribution.
+
+NLW represents the current state of the art within the rotation-equivariant class. Its oracle formula is derived under a fourth-moment condition and its kernel-density estimator is calibrated to the Marchenko–Pastur spectral limit; while random matrix universality extends this foundation beyond Gaussianity, the method degrades when the empirical spectral distribution departs substantially from the Marchenko–Pastur shape at finite sample sizes, as occurs under heavy tails [Cont, 2001, McNeil et al., 2015] or outlier contamination [Huber and Ronchetti, 2009].
+
+We propose replacing these analytically derived eigenvalues with *leave-one-out (LOO) cross-validated eigenvalues*. For each eigendirection $w_{-i,j}$ of the leave-one-out sample covariance, the LOO eigenvalue averages the squared projection of the held-out observation onto that direction. Conditional on $w_{-i,j}$, this squared projection is an unbiased estimator of $w_{-i,j}^\top \Sigma w_{-i,j}$, the true population variance measured specifically along that data-dependent eigendirection. Crucially, this unbiasedness requires only that the population covariance $\Sigma$ exists (i.e., finite second moments); it does not depend on Gaussianity, spectral structure, or higher-moment conditions, providing a distribution-free starting point for shrinkage that remains valid precisely where NLW's calibration fails.
+
+The LOO eigenvalue sequence preserves the sample trace exactly but is too noisy to use as a direct plug-in estimator. We reduce this variance by applying the pool-adjacent-violators algorithm (PAVA), which computes the $L_2$ projection of the LOO sequence onto the *monotone cone* --- the set of all non-increasing vectors in $\mathbb{R}^p$. This projection is monotone non-increasing, non-negative (since the LOO inputs are non-negative), and trace-preserving. We prove that it is the exact solution of a constrained quadratic program that simultaneously enforces monotonicity, trace preservation, and non-negativity, so the three constraints collapse to a single PAVA call at $O(p \log p)$ cost.
+
+GapPAVA-LOO refines the basic estimator by making the pooling adaptive rather than uniform. Instead of applying equal smoothing pressure across the entire spectrum, it uses the LOO eigengaps (the differences between consecutive LOO eigenvalues) to modulate the penalty strength directly. Large gaps receive little penalty and are preserved, allowing genuine spectral breaks to remain intact; small gaps receive strong penalty and are pooled, suppressing noise in the bulk. This gap-level adaptation allows the estimator to automatically conform to the shape of the underlying spectrum without requiring prior knowledge of its structure.
+
+Our empirical evaluation demonstrates that the LOO-based estimators
+maintain stable performance across all three sampling regimes --- Gaussian,
+heavy-tailed, and contaminated --- while NLW degrades when the empirical
+spectral distribution departs from the Marchenko--Pastur shape at finite
+sample sizes. We evaluate all estimators across five benchmark
+populations, six concentration ratios, and three sampling distributions.
+
+## Contributions
+
+(i) We define the LOO eigenvalue target and establish its conditional
+unbiasedness for the directional variance along each LOO eigendirection,
+with no distributional assumptions beyond finite second moments
+(@sec-loo).
+
+(ii) We cast rotation-equivariant eigenvalue shrinkage as an isotonic
+regression problem and show that the LOO target lies in the feasible
+region of the PAVA operator, so that PAVA solves the three-constraint QP
+(monotonicity, trace, non-negativity) exactly in a single $O(p \log p)$
+call (@sec-qp-pava).
+
+(iii) We introduce GapPAVA-LOO, a gap-weighted extension
+that modulates pooling strength using LOO eigengaps (@sec-gap-weighted).
+
+(iv) We evaluate all estimators across five populations and three
+sampling distributions, demonstrating empirical robustness of the LOO
+family under heavy tails and contamination (@sec-experiments).
+
+
+# Background and Notation  {#sec-background}
+
+This section establishes the data model, spectral decomposition conventions, and performance metrics used throughout. We focus specifically on the rotation-equivariant framework and the finite-sample oracle, as these define the estimation target that our LOO-based estimators aim to approximate without distributional assumptions.
+
+## Data model
+
+Let $x_1, x_2, \ldots, x_n \in \R^p$ be independent observations drawn
+from a $p$-variate distribution with mean $\mu$ and positive-definite
+covariance matrix $\Sigma \in \R^{p \times p}$. We assume throughout
+that the data have been centered, so that $\bar{x} = n^{-1}\sum_{i=1}^n
+x_i = 0$. (In practice, centering is applied as a preprocessing step;
+all subsequent formulae condition on centered data.) We collect the
+observations as rows of a data matrix $X \in \R^{n \times p}$, where the
+$i$-th row is $x_i^\top$.
+
+## Sample covariance matrix
+
+The sample covariance matrix is defined as
+$$
+S = \frac{1}{n} X^\top X = \frac{1}{n} \sum_{i=1}^{n} x_i x_i^\top,
+$$ {#eq-sample-cov}
+where $X \in \R^{n \times p}$ is the centered data matrix and $x_i \in
+\R^p$ is the $i$-th observation. Because the data are centered,
+@eq-sample-cov is equivalent to the usual unbiased estimator up to a
+factor of $n/(n-1)$; we use the $1/n$ convention to match
+@ledoit2020analytical.
+
+We work in the high-dimensional regime where the concentration ratio
+$$
+c = \frac{p}{n}
+$$ {#eq-concentration}
+is bounded away from zero, with both $p$ and $n$ large. When $c \geq 1$
+the sample covariance is rank-deficient and singular.
+
+## Eigendecompositions
+
+Write the eigendecomposition of the sample covariance as
+$$
+S = U \Lambda U^\top, \quad
+\Lambda = \diag(\lambda_1^S, \lambda_2^S, \ldots, \lambda_p^S),
+$$ {#eq-sample-eigen}
+where $U = [u_1, u_2, \ldots, u_p] \in \R^{p \times p}$ is the
+orthogonal matrix of sample eigenvectors and
+$\lambda_1^S \geq \lambda_2^S \geq \cdots \geq \lambda_p^S \geq 0$ are
+the sample eigenvalues in non-increasing order. We refer to $u_j$ as the
+$j$-th sample eigenvector and $\lambda_j^S$ as the $j$-th sample
+eigenvalue.
+
+The population covariance has the decomposition
+$$
+\Sigma = Q \Theta Q^\top, \quad
+\Theta = \diag(\theta_1, \theta_2, \ldots, \theta_p),
+$$ {#eq-pop-eigen}
+where $Q = [q_1, q_2, \ldots, q_p] \in \R^{p \times p}$ is the
+orthogonal matrix of population eigenvectors and
+$\theta_1 \geq \theta_2 \geq \cdots \geq \theta_p > 0$ are the
+population eigenvalues.
+
+In high dimensions, the sample eigenvalues $\lambda_j^S$ are
+systematically biased estimators of the population eigenvalues
+$\theta_j$: the largest sample eigenvalues overestimate their population
+counterparts and the smallest underestimate them
+[@marchenko1967distribution]. The sample eigenvectors $u_j$ are also
+inconsistent estimators of the population eigenvectors $q_j$ when
+$c > 0$, though they remain the best available basis for
+rotation-equivariant estimation [@bai2010spectral].
+
+## Rotation-equivariant estimators {#sec-rotation-equiv}
+
+Intuitively, a rotation-equivariant estimator treats all directions in space equally: if you rotate the data, the estimated covariance rotates by exactly the same amount. This symmetry implies that the estimator cannot "prefer" any specific coordinate axis; it must rely solely on the intrinsic geometry of the data cloud. Formally, an estimator $\hat{\Sigma} : \R^{n \times p} \to \R^{p \times p}$ is rotation-equivariant if, for every orthogonal matrix $R \in \R^{p \times p}$,
+$$
+\hat{\Sigma}(X R) = R^\top \hat{\Sigma}(X) R.
+$$ {#eq-rotation-equiv}
+Any rotation-equivariant estimator can be written as
+$$
+\hat{\Sigma} = U \, \diag(d_1, d_2, \ldots, d_p) \, U^\top,
+$$ {#eq-re-form}
+where $U$ is the sample eigenvector matrix from @eq-sample-eigen and $d = (d_1, \ldots, d_p) \in \R^p$ is a vector of shrinkage eigenvalues that depends on the data only through the sample eigenvalues $\lambda_1^S, \ldots, \lambda_p^S$. **The entire estimation problem thus reduces to choosing the vector $d$**, which is precisely what the LOO construction in @sec-loo addresses. By restricting ourselves to this class, we avoid the computational and statistical complexity of estimating full matrix structures while ensuring our estimator respects the underlying rotational symmetry of the covariance model.
+
+## The finite-sample oracle {#sec-oracle}
+
+The optimal rotation-equivariant estimator under Frobenius loss is the finite-sample oracle $\Sn$ defined by @ledoit2020analytical [eq.~2.3]:
+$$
+\Sn = U \, \diag\bigl(u_1^\top \Sigma \, u_1, \;\ldots,\; u_p^\top \Sigma \, u_p\bigr) \, U^\top.
+$$ {#eq-oracle}
+The $j$-th diagonal entry $u_j^\top \Sigma \, u_j$ is the *oracle directional variance*: the true population variance measured along the $j$-th sample eigenvector $u_j$. The oracle $\Sn$ represents the best possible performance any rotation-equivariant estimator can achieve, because it assigns the exact population variances to the (noisy) sample eigenvectors. It is unattainable in practice because $\Sigma$ is unknown, but its loss provides the theoretical floor that defines our performance scale.
+
+## Performance metric {#sec-prial}
+
+Raw Frobenius loss depends on $p$, $n$, and the population spectrum, making values incomparable across settings. We therefore report the **Percentage Relative Improvement in Average Loss (PRIAL)**, a scale-free score that expresses how much of the *attainable* improvement over the sample covariance an estimator has achieved:
+$$
+\PRIAL(\hat{\Sigma})
+= 100 \times
+\frac{
+\E[\|S - \Sigma\|_F^2] - \E[\|\hat{\Sigma} - \Sigma\|_F^2]
+}{
+\E[\|S - \Sigma\|_F^2] - \E[\|\Sn - \Sigma\|_F^2]
+}.
+$$ {#eq-prial}
+The scale is anchored at two reference points:
+
+-   **PRIAL = 0**: the estimator performs no better than the sample covariance $S$ (the "do-nothing" baseline).
+-   **PRIAL = 100**: the estimator matches the finite-sample oracle $\Sn$, the best possible rotation-equivariant estimator.
+-   **PRIAL < 0**: the estimator is actively worse than the sample covariance.
+-   **0 < PRIAL < 100**: the fraction of the *gap between sample and oracle* that the estimator has closed.
+
+Because the denominator is the oracle's improvement rather than the sample loss itself, PRIAL measures proximity to the theoretical optimum within the rotation-equivariant class, not merely improvement over the naive baseline. All expectations are taken over the sampling distribution.
+
+## Loss functions {#sec-losses}
+
+We evaluate estimators under two loss functions that measure complementary aspects of accuracy.
+
+**Frobenius loss (entry-wise accuracy).** The Frobenius loss is the standard matrix distance measure:
+$$
+L_F(\hat{\Sigma}, \Sigma)
+  = \|\hat{\Sigma} - \Sigma\|_F^2
+  = \sum_{i,j} (\hat{\Sigma}_{ij} - \Sigma_{ij})^2.
+$$ {#eq-loss-fr}
+Because rotation-equivariant estimators share the sample eigenvectors $U$, this reduces to $\sum_{j=1}^p (d_j - u_j^\top \Sigma \, u_j)^2$, where $d_j$ are the shrinkage eigenvalues from @eq-re-form. Since the largest eigenvalues contribute disproportionately to the total variance, Frobenius loss is *dominated by errors in the leading eigenvalues*. It is the natural metric for general covariance estimation.
+
+**Minimum-variance loss (inverse accuracy).** Many downstream tasks --- portfolio optimisation, discriminant analysis, anomaly detection --- depend on $\Sigma^{-1}$ rather than $\Sigma$. The minimum-variance (MV) loss measures performance in the Markowitz minimum-variance portfolio problem [@ledoit2012nonlinear]:
+$$
+L_{\mathrm{MV}}(\hat{\Sigma}, \Sigma)
+  = \frac{
+    \trace\bigl(\hat{\Sigma}^{-1} \Sigma \, \hat{\Sigma}^{-1}\bigr)
+  }{
+    \bigl[\trace(\hat{\Sigma}^{-1})\bigr]^2
+  }
+  \;-\; \frac{1}{\trace(\Sigma^{-1})}.
+$$ {#eq-loss-mv}
+Matrix inversion amplifies small eigenvalues ($\lambda_{\min} \to 1/\lambda_{\min}$), so MV loss is *dominated by errors in the smallest eigenvalues*. An estimator can achieve excellent Frobenius loss (accurate leading eigenvalues) yet fail catastrophically on MV loss if it shrinks the trailing eigenvalues too aggressively toward zero. The MV loss is defined only when $\hat{\Sigma}$ is invertible, which in our setting requires $c < 1$.
+
+## Existing rotation-equivariant estimators {#sec-baselines}
+
+We compare against five established estimators.
+
+Linear shrinkage (LW2004) [@ledoit2004wellconditioned] shrinks the
+sample covariance toward a scalar multiple of the identity:
+$\hat{\Sigma} = (1-\alpha) S + \alpha (\trace(S)/p) I$, where $\alpha
+\in [0, 1]$ is the shrinkage intensity, $S$ is the sample covariance,
+$\trace(S)$ is its trace, $p$ is the dimension, and $I$ is the identity
+matrix. The intensity $\alpha$ is chosen to minimise an unbiased estimate
+of the Frobenius risk.
+
+Oracle Approximating Shrinkage (OAS) [@chen2010shrinkage] uses the
+same target as LW2004 but derives the shrinkage intensity under a
+Gaussian assumption, yielding a closed-form expression that is more
+accurate when the data are in fact Gaussian.
+
+Schafer--Strimmer [@schafer2005shrinkage] shrinks toward a diagonal
+target (element-wise shrinkage of off-diagonal entries), preserving the
+marginal variances while regularising the correlations.
+
+Analytic Nonlinear Shrinkage (NLW) [@ledoit2020analytical] estimates
+the limiting spectral density of $S$ via a kernel-density estimator
+calibrated to the Marchenko--Pastur law, and applies a pointwise
+transformation to each sample eigenvalue. NLW is asymptotically optimal
+under the fourth-moment conditions of @ledoit2020analytical [Theorem 3.1],
+which hold for Gaussian and sub-Gaussian entries.
+
+POET [@fan2013large] assumes an approximate factor model
+$\Sigma = B B^\top + \Psi$, where $B \in \R^{p \times K}$ is a factor
+loading matrix, $K$ is the number of factors, and $\Psi$ is a diagonal
+residual covariance. POET estimates $B$ via principal components and
+applies soft-thresholding to the residual. POET is not
+rotation-equivariant; we include it as the canonical comparator on
+factor-structured populations.
+
+
+# The LOO Eigenvalue Target {#sec-loo}
+
+The leave-one-out (LOO) eigenvalue construction replaces the NLW
+shrinkage eigenvalues with a cross-validated estimate that requires no
+distributional assumptions. The idea is to
+estimate the population variance along each eigendirection using data
+that were not involved in selecting that direction.
+
+## Leave-one-out sample covariance
+
+For each observation $i \in \{1, \ldots, n\}$, define the leave-one-out
+sample covariance matrix as the sample covariance computed from all
+observations except the $i$-th:
+$$
+S_{-i} = \frac{1}{n-1} \sum_{k \neq i} x_k x_k^\top,
+$$ {#eq-loo-cov}
+where $x_k \in \R^p$ is the $k$-th centered observation. Let
+$$
+S_{-i} = W_{-i} \, \Gamma_{-i} \, W_{-i}^\top
+$$ {#eq-loo-eigen}
+be the eigendecomposition of $S_{-i}$, where
+$W_{-i} = [w_{-i,1}, \ldots, w_{-i,p}] \in \R^{p \times p}$ is the
+orthogonal matrix of LOO eigenvectors and $\Gamma_{-i} =
+\diag(\gamma_{-i,1}, \ldots, \gamma_{-i,p})$ contains the LOO
+eigenvalues in non-increasing order,
+$\gamma_{-i,1} \geq \cdots \geq \gamma_{-i,p} \geq 0$.
+
+## LOO eigenvalue definition
+
+::: {.callout-note appearance="minimal"}
+**Definition 1 (LOO eigenvalue).** The LOO eigenvalue at rank $j$, for
+$j = 1, \ldots, p$, is
+$$
+\hat{\lambda}_j^{\mathrm{LOO}}
+= \frac{1}{n} \sum_{i=1}^{n} \bigl(w_{-i,j}^\top x_i\bigr)^2,
+$$ {#eq-loo-def}
+where $w_{-i,j} \in \R^p$ is the $j$-th eigenvector of the leave-one-out
+sample covariance $S_{-i}$ from @eq-loo-eigen, and $x_i \in \R^p$ is the
+held-out observation.
+:::
+
+The quantity $(w_{-i,j}^\top x_i)^2$ is the squared projection of the
+held-out observation $x_i$ onto the $j$-th LOO eigendirection
+$w_{-i,j}$. Because $x_i$ was not used to compute $S_{-i}$ or its
+eigenvectors, this projection provides an out-of-sample estimate of the
+variance along that direction. The LOO eigenvalue $\hat{\lambda}_j^{
+\mathrm{LOO}}$ averages this estimate across all $n$ leave-one-out
+splits.
+
+## Conditional unbiasedness for directional variance
+
+::: {.callout-note appearance="minimal"}
+**Proposition 1 (Conditional unbiasedness).**
+Let $x_1, \ldots, x_n$ be independent with common covariance $\Sigma$.
+Conditional on the leave-one-out eigenvector $w_{-i,j}$, the held-out
+observation $x_i$ is independent of $w_{-i,j}$ (since $x_i$ was excluded
+from the computation of $S_{-i}$). By the law of iterated expectations,
+the squared projection satisfies
+$$
+\E\bigl[(w_{-i,j}^\top x_i)^2 \mid w_{-i,j}\bigr]
+= w_{-i,j}^\top \Sigma \, w_{-i,j},
+$$ {#eq-unbiased}
+where $\Sigma$ is the population covariance. Averaging over the
+leave-one-out splits:
+$$
+\E\bigl[\hat{\lambda}_j^{\mathrm{LOO}}\bigr]
+= \E\bigl[w_{-i,j}^\top \Sigma \, w_{-i,j}\bigr].
+$$ {#eq-loo-expectation}
+:::
+
+@eq-unbiased depends only on independence and finite second moments; no
+Gaussian, spectral, or higher-moment assumptions are required. Note,
+however, that the quantity being estimated is the variance along the LOO
+eigendirection $w_{-i,j}$, not along the full-sample eigendirection
+$u_j$.
+
+## Direction mismatch between LOO and plug-in eigenvectors {#sec-mismatch}
+
+There is a subtlety in how the LOO target is used. The LOO eigenvalue
+measures variance along the leave-one-out direction $w_{-i,j}$, but the
+final estimator assigns that value to the full-sample direction $u_j$:
+$\hat{\Sigma} = U \, \diag(d) \, U^\top$. We are, in effect, measuring a
+variance along one axis and reporting it on a neighbouring axis. The
+relevant question is whether those two axes are close enough for this to
+be harmless.
+
+They are not always close. When $p$ is fixed and $n \to \infty$ both
+$w_{-i,j}$ and $u_j$ converge to the true eigenvector $q_j$ and the two
+quantities coincide. But in the high-dimensional regime $p/n \to c > 0$
+neither is consistent for $q_j$, and the angle between $w_{-i,j}$ and
+$u_j$ converges to a nonzero limit set by $c$ and the local spectral
+gap [@bai2010spectral; @benaych2011eigenvalues]. Eigenvector
+inconsistency is a first-order effect here, not a vanishing one, so we do
+not claim the mismatch is small in magnitude.
+
+What makes it benign is *where* it is large. The overlap between two
+sample-based eigenvectors is governed by the spectral gap: well-separated
+eigenvalues (spikes, large gaps) have nearly aligned $w_{-i,j}$ and $u_j$,
+so the mismatch is small exactly where the assigned value matters most.
+Crowded eigenvalues (the bulk, small gaps) have poorly aligned
+eigenvectors, so the mismatch is large --- but this is precisely the
+region where shrinkage pools the eigenvalues toward a common plateau, so
+the neighbouring axes are being handed nearly equal target values anyway.
+Assigning a slightly-misdirected variance costs little when the targets
+on either side are interchangeable. The mismatch is therefore large only
+where the targets are fungible, and the targets are sharp only where the
+mismatch is small.
+
+This is structurally different from the Marchenko--Pastur spreading bias
+that shrinkage exists to correct. That bias inflates the largest sample
+eigenvalues and deflates the smallest by an $O(1)$ amount regardless of
+the gaps; it is the dominant, gap-independent distortion. The directional
+mismatch, by contrast, is self-limiting through the gap--overlap coupling
+above. This is consistent with the empirical results, where the LOO-based
+estimators match or exceed NLW across all populations and concentration
+ratios under Gaussian sampling (@sec-gaussian). A sharp finite-$c$ bound
+on the residual mismatch bias --- via the eigenvector-overlap calculus of
+random matrix theory or a Davis--Kahan argument applied to the LOO
+resolvent --- remains open.
+
+```{python}
+#| label: fig-loo-vs-pca
+#| fig-cap: "Bias--variance trade-off between sample (PCA) and leave-one-out
+#|   (LOO) eigenvalues across 400 Gaussian replicates ($p = 30$, $n = 120$,
+#|   $c = 0.25$). Top row: identity population ($\\Sigma = I$) --- PCA
+#|   eigenvalues spread into a smooth curve away from the flat truth (dashed at
+#|   1), while the LOO mean (bold) lies on the truth at every rank. Bottom row:
+#|   Bai--Silverstein ($10/3/1$, $20\\%/40\\%/40\\%$) --- PCA's smooth descent
+#|   conceals the three-plateau structure entirely, whereas the LOO mean
+#|   recovers three distinct bands aligned with the true levels (dashed). The
+#|   LOO target is conditionally unbiased for directional variance (Proposition
+#|   1) but high-variance; the isotonic pooling of Section 4 removes most of
+#|   that variance while preserving the recovered structure."
+#| fig-width: 7.5
+#| fig-height: 6.2
+
+def _sample_cov(Xm, ddof=1):
+    Xc = Xm - Xm.mean(axis=0)
+    return Xc.T @ Xc / (len(Xm) - ddof)
+
+def _pca_eigs(Xm):
+    vals, _ = np.linalg.eigh(_sample_cov(Xm))
+    return vals[::-1]
+
+def _loo_eigs(Xm):
+    n, p = Xm.shape
+    Z = np.zeros((n, p))
+    for i in range(n):
+        mask = np.arange(n) != i
+        Xi = Xm[mask]; mu_i = Xi.mean(axis=0)
+        vals_i, vecs_i = np.linalg.eigh(_sample_cov(Xi, ddof=0))
+        Vi = vecs_i[:, np.argsort(vals_i)[::-1]]
+        Z[i] = (Xm[i] - mu_i) @ Vi
+    return Z.var(axis=0, ddof=1)
+
+def _rot_sigma(eigs, seed=0):
+    rng = np.random.default_rng(seed)
+    Q, _ = np.linalg.qr(rng.standard_normal((len(eigs), len(eigs))))
+    return Q @ np.diag(eigs) @ Q.T
+
+P_, N_, REPS_ = 30, 120, 400
+n1, n2 = int(0.2 * P_), int(0.4 * P_); n3 = P_ - n1 - n2
+bs_eigs = np.array([10.0] * n1 + [3.0] * n2 + [1.0] * n3)
+_res = {}
+for name, Sig in [("id", np.eye(P_)), ("bs", _rot_sigma(bs_eigs, seed=0))]:
+    L = np.linalg.cholesky(Sig); pa = []; lo = []
+    for r in range(REPS_):
+        rng = np.random.default_rng(r)
+        Xm = rng.standard_normal((N_, P_)) @ L.T
+        pa.append(_pca_eigs(Xm)); lo.append(_loo_eigs(Xm))
+    _res[name] = {"pca": np.array(pa), "loo": np.array(lo)}
+
+PCA_C, LOO_C = "#1f4e79", "#a14e1f"
+ranks = np.arange(1, P_ + 1)
+ylims = {"id": (-0.2, 4.2), "bs": (-1.0, 15.5)}
+fig, axes = plt.subplots(2, 2, figsize=(7.5, 6.2), sharex=True, sharey="row")
+for row, name in enumerate(["id", "bs"]):
+    for col, (est, c) in enumerate([("PCA", PCA_C), ("LOO", LOO_C)]):
+        ax = axes[row, col]
+        tr = _res[name]["pca" if est == "PCA" else "loo"]
+        for t in tr:
+            ax.plot(ranks, t, color=c, alpha=0.05, linewidth=0.6)
+        ax.plot(ranks, tr.mean(axis=0), color=c, linewidth=2.0, label=f"mean {est}")
+        if name == "id":
+            ax.axhline(1.0, color="black", ls="--", lw=1.0, label="truth")
+        else:
+            for lo_, hi_, val in [(0.5, n1 + 0.5, 10), (n1 + 0.5, n1 + n2 + 0.5, 3),
+                                  (n1 + n2 + 0.5, P_ + 0.5, 1)]:
+                ax.hlines(val, lo_, hi_, colors="black", lw=1.0, ls="--")
+            ax.plot([], [], color="black", lw=1.0, ls="--", label="truth")
+        ax.set_ylim(ylims[name]); ax.grid(True, alpha=0.3); ax.set_axisbelow(True)
+        ax.legend(fontsize=7, loc="upper right")
+        if row == 0:
+            ax.set_title(f"{est} eigenvalues", fontsize=10)
+        if row == 1:
+            ax.set_xlabel("Rank $j$")
+axes[0, 0].set_ylabel(r"$\hat{\lambda}_j$ (identity)")
+axes[1, 0].set_ylabel(r"$\hat{\lambda}_j$ (Bai--Silverstein)")
+plt.tight_layout()
+plt.savefig(FIG / "loo_vs_pca.png", dpi=180, bbox_inches="tight"); plt.show()
+```
+
+## Trace preservation
+
+::: {.callout-note appearance="minimal"}
+**Proposition 2 (Trace preservation).**
+The LOO eigenvalue sequence sums to the sample trace:
+$$
+\sum_{j=1}^{p} \hat{\lambda}_j^{\mathrm{LOO}}
+= \frac{1}{n} \sum_{i=1}^{n} \|x_i\|^2
+= \trace(S),
+$$ {#eq-trace-preserve}
+where $\|x_i\|^2 = x_i^\top x_i$ is the squared Euclidean norm of the
+$i$-th observation and $\trace(S) = \sum_{j=1}^p \lambda_j^S$ is the
+trace of the sample covariance.
+:::
+
+\noindent\textit{Proof.} For each $i$, the LOO eigenvectors $w_{-i,1},
+\ldots, w_{-i,p}$ form an orthonormal basis of $\R^p$, so
+$\sum_{j=1}^p (w_{-i,j}^\top x_i)^2 = \|x_i\|^2$. Summing the
+definition @eq-loo-def over $j$:
+$$
+\sum_{j=1}^p \hat{\lambda}_j^{\mathrm{LOO}}
+= \frac{1}{n} \sum_{i=1}^n \sum_{j=1}^p (w_{-i,j}^\top x_i)^2
+= \frac{1}{n} \sum_{i=1}^n \|x_i\|^2
+= \trace(S). \qquad \qed
+$$ {#eq-trace-proof}
+
+This means that any estimator built from the LOO eigenvalues preserves
+the sample trace without requiring an explicit rescaling step. The total
+variance attributed to all eigendirections by the LOO construction is
+exactly the same as the total variance in the sample covariance.
+
+## Variance and the need for pooling
+
+Each term $(w_{-i,j}^\top x_i)^2$ in @eq-loo-def is a single squared
+projection, and the average is over only $n$ terms. Under Gaussian
+sampling, $(w_{-i,j}^\top x_i)^2$ has a scaled $\chi^2_1$ distribution,
+so its standard deviation equals its mean times $\sqrt{2}$. The standard
+deviation of the LOO eigenvalue $\hat{\lambda}_j^{\mathrm{LOO}}$ is
+therefore approximately $(w_{-i,j}^\top \Sigma \, w_{-i,j}) \cdot
+\sqrt{2/n}$, which is large relative to the inter-eigenvalue spacing in
+the bulk of the spectrum.
+
+@fig-loo-vs-pca illustrates this trade-off: sample eigenvalues (left
+panel) exhibit the characteristic Marchenko--Pastur spreading bias but
+are tightly concentrated; LOO eigenvalues (right panel) are centred on
+the truth but jitter substantially from replicate to replicate. A useful
+estimator must reduce this variance while preserving the directional
+unbiasedness and trace properties established above.
+
+
+# Monotone Pooling and the QP-PAVA Equivalence {#sec-qp-pava}
+
+The variance of the raw LOO sequence motivates imposing structure. A
+natural constraint is monotonicity: because the LOO eigenvalues
+estimate population directional variances along directions selected by
+the sample eigenvectors, and the sample eigenvectors are ordered by
+decreasing sample variance, we expect the corresponding population
+variances to be non-increasing (at least approximately). Enforcing
+monotonicity by pooling adjacent ranks that violate the ordering averages
+out the high-frequency noise while preserving the large-scale spectral
+shape.
+
+## The constrained quadratic program
+
+We seek the vector $d \in \R^p$ closest to the LOO sequence in $L_2$
+that satisfies three constraints: monotonicity, trace preservation, and
+non-negativity.
+$$
+\begin{aligned}
+d^* \;=\; \argmin_{d \in \R^p}
+& \quad \frac{1}{2}
+  \sum_{j=1}^{p} \bigl(d_j - \hat{\lambda}_j^{\mathrm{LOO}}\bigr)^2 \\
+\text{subject to}
+& \quad d_1 \geq d_2 \geq \cdots \geq d_p, \\
+& \quad d_j \geq 0 \quad \text{for all } j = 1, \ldots, p, \\
+& \quad \sum_{j=1}^{p} d_j = \trace(S),
+\end{aligned}
+$$ {#eq-qp}
+where $d_j$ is the $j$-th shrinkage eigenvalue,
+$\hat{\lambda}_j^{\mathrm{LOO}}$ is the LOO eigenvalue from @eq-loo-def,
+and $\trace(S)$ is the sample trace. The objective is the sum of squared
+deviations from the LOO target; the constraints enforce that the
+resulting estimator $\hat{\Sigma} = U \, \diag(d) \, U^\top$ has
+non-increasing, non-negative eigenvalues that sum to $\trace(S)$.
+
+## The PAVA estimator
+
+The pool-adjacent-violators algorithm (PAVA) [@barlow1972statistical]
+solves the $L_2$ projection onto the monotone cone. Given any sequence
+$y = (y_1, \ldots, y_p) \in \R^p$, PAVA returns the non-increasing
+sequence $\hat{y}$ that minimises $\sum_{j=1}^p (\hat{y}_j - y_j)^2$:
+$$
+\mathrm{PAVA}(y) = \argmin_{\hat{y}:\; \hat{y}_1 \geq \cdots \geq \hat{y}_p}
+\frac{1}{2} \sum_{j=1}^{p} (\hat{y}_j - y_j)^2.
+$$ {#eq-pava-def}
+The algorithm proceeds by scanning the sequence from left to right; when
+it encounters a violation ($y_j < y_{j+1}$), it replaces the violating
+pair (and any previously pooled block) with their average. The output is
+a piecewise-constant non-increasing sequence whose block averages equal
+the input averages over the same blocks.
+
+::: {.callout-note appearance="minimal"}
+**Proposition 3 (QP-PAVA equivalence).**
+Let $\hat{\lambda}^{\mathrm{LOO}} = (\hat{\lambda}_1^{\mathrm{LOO}},
+\ldots, \hat{\lambda}_p^{\mathrm{LOO}}) \in \R^p$ be the LOO eigenvalue
+sequence from @eq-loo-def. By Proposition 2 this sequence satisfies
+$\sum_{j=1}^p \hat{\lambda}_j^{\mathrm{LOO}} = \trace(S)$, and by
+construction (as a sum of squares) each entry is non-negative. Then the
+solution $d^*$ of the quadratic program @eq-qp equals the PAVA output:
+$d^* = \mathrm{PAVA}(\hat{\lambda}^{\mathrm{LOO}})$.
+:::
+
+In plain terms: the LOO sequence already sums to $\trace(S)$ (Proposition
+2) and is non-negative by construction (@eq-loo-def is a sum of squares),
+so PAVA's block-averaging mechanic satisfies all three constraints ---
+monotonicity, trace preservation, and non-negativity --- automatically.
+The apparently elaborate three-constraint QP collapses to a single
+sorting-based algorithm.
+
+\noindent\textit{Proof sketch.} The argument has three parts. (i) PAVA
+returns the $L_2$ projection onto the monotone cone, which minimises the
+same objective as the QP over the larger set of all non-increasing
+sequences. (ii) PAVA preserves the sum of any contiguous block of its
+input, and therefore preserves the total sum; since the input sums to
+$\trace(S)$ by Proposition 2, the output does as well. (iii) The LOO eigenvalues are non-negative by construction (each is an
+average of squared projections, @eq-loo-def), and block averages of
+non-negative values are non-negative, so the non-negativity constraint
+is satisfied unconditionally for all values of $c$. The PAVA solution is thus
+feasible for the QP and minimises the objective over a superset of the
+feasible set; it is therefore optimal. The full proof appears in
+@sec-app-qp-pava.
+
+The practical consequence is that the three-constraint QP in @eq-qp
+collapses to a single call to the PAVA algorithm, which runs in $O(p)$
+time on average and $O(p \log p)$ in the worst case
+[@barlow1972statistical].
+
+## Computational cost
+
+The full PAVA-LOO pipeline has two stages: computing the LOO eigenvalues
+and applying PAVA. The LOO eigenvalues in @eq-loo-def require, for each
+held-out observation $i$, the eigendecomposition of $S_{-i}$. Rather
+than computing $n$ separate eigendecompositions at $O(np^3)$ total cost,
+we exploit the rank-one structure $S_{-i} = \frac{n}{n-1} S -
+\frac{1}{n-1} x_i x_i^\top$ and apply a rank-one eigendecomposition
+update, reducing the per-observation cost to $O(p^2)$ and the total to
+$O(np^2)$. The rank-one update algorithm is standard; we use the
+secular-equation approach, which requires $O(p^2)$ operations per update
+and is numerically stable except when eigenvalues of $S$ are nearly
+degenerate, in which case deflation is applied. The PAVA step costs
+$O(p \log p)$. The overall complexity is $O(np^2 + p \log p)$, the same
+order as the eigendecomposition of $S$ itself.
+
+
+# Gap-Weighted Extensions {#sec-gap-weighted}
+
+The PAVA estimator imposes strict monotone pooling: whenever adjacent
+LOO eigenvalues violate monotonicity, they are replaced by their average.
+This is the right inductive bias for populations with discrete plateau
+structure, such as the Bai--Silverstein or Factor populations in our
+benchmark, where groups of eigenvalues share a common value and should be
+pooled. However, on populations with smoothly decaying spectra --- such
+as AR(1) or the Smooth population --- PAVA pools too aggressively,
+flattening gradual decay that should be preserved.
+
+## GapPAVA-LOO
+
+To adapt the pooling strength to the local spectral structure, we
+introduce a gap-weighted variant. Define the LOO eigengap at rank $j$
+as the difference between consecutive LOO eigenvalues:
+$$
+\Delta_j^{\mathrm{LOO}}
+= \hat{\lambda}_j^{\mathrm{LOO}} - \hat{\lambda}_{j+1}^{\mathrm{LOO}},
+\quad j = 1, \ldots, p-1.
+$$ {#eq-eigengap}
+Unlike sample eigengaps, LOO eigengaps can be negative when
+$\hat{\lambda}_{j+1}^{\mathrm{LOO}} > \hat{\lambda}_j^{\mathrm{LOO}}$
+--- precisely a monotonicity violation. A large positive gap suggests a
+genuine spectral break; a small or negative gap indicates that ranks $j$
+and $j+1$ belong to the same spectral block and should be pooled. Using
+the LOO eigenvalues rather than the sample eigenvalues avoids inheriting
+the Marchenko--Pastur spreading bias that inflates sample eigengaps at
+the spectral edges and compresses them in the bulk.
+
+GapPAVA-LOO replaces the hard isotonic constraint in @eq-qp with a soft
+total-variation penalty whose strength varies across the spectrum. The
+optimisation problem becomes
+$$
+\begin{aligned}
+\min_{d \in \R^p} \quad
+& \|d - \hat{\lambda}^{\mathrm{LOO}}\|_2^2
+  + \eta \sum_{j=1}^{p-1} \rho_j \, (d_j - d_{j+1}) \\
+\text{subject to} \quad
+& d_1 \geq d_2 \geq \cdots \geq d_p \geq 0,
+\end{aligned}
+$$ {#eq-gap-pava}
+where $\hat{\lambda}^{\mathrm{LOO}}$ is the LOO eigenvalue sequence from
+@eq-loo-def, $d_j$ is the $j$-th shrinkage eigenvalue, and the gap
+weights are
+$$
+\rho_j = \exp\!\Bigl(-\frac{\Delta_j^{\mathrm{LOO}}}{s_g}\Bigr),
+\qquad
+s_g = \mathrm{median}\bigl(|\Delta_1^{\mathrm{LOO}}|, \ldots,
+|\Delta_{p-1}^{\mathrm{LOO}}|\bigr),
+$$ {#eq-gap-weights}
+with $\Delta_j^{\mathrm{LOO}}$ the LOO eigengap from @eq-eigengap.
+A large positive gap ($\Delta_j^{\mathrm{LOO}} \gg s_g$) drives
+$\rho_j$ toward zero, allowing $d_j$ and $d_{j+1}$ to differ freely.
+A small positive gap drives $\rho_j$ toward one, penalising differences
+and encouraging pooling. A negative gap (monotonicity violation) drives
+$\rho_j$ above one, applying extra pooling pressure --- a violation is
+a strong signal that the two positions belong to the same spectral block.
+The normalisation by $s_g$ (the median absolute gap) makes the weights
+scale-invariant. The overall regularisation strength
+$\eta = 0.1 \cdot \mathrm{std}(\hat{\lambda}^{\mathrm{LOO}})$ ensures
+the total-variation term refines plateau boundaries without dominating
+the $L_2$ fit.
+
+Under the monotonicity constraint $d_j \geq d_{j+1}$, each difference
+$(d_j - d_{j+1})$ is non-negative, so the penalty
+$\rho_j(d_j - d_{j+1})$ coincides with $\rho_j |d_j - d_{j+1}|$ and
+the absolute value is redundant. The resulting problem is convex: the
+objective is a sum of a strictly convex quadratic and a linear penalty
+(with positive coefficients $\rho_j \geq 0$ --- the monotonicity
+constraint forces $d_j - d_{j+1} \geq 0$, so even $\rho_j > 1$ terms
+remain linear in a non-negative variable) over a polyhedral feasible
+set. Crucially, the penalty acts on the differences $d_j - d_{j+1}$, not on
+the data-fitting term, so this is not a weighted isotonic regression in
+the sense of @robertson1988order (which weights the squared residuals);
+it is an order-constrained total-variation problem of fused-lasso type.
+It nonetheless admits an exact, linear-time solution. Because the penalty
+is linear on the feasible set, its (constant) subgradient enters the
+stationarity condition as an additive offset, so the problem reduces to
+ordinary isotonic regression on a shifted target,
+$$
+\tilde{y}_j = \hat{\lambda}_j^{\mathrm{LOO}}
+  + \tfrac{1}{2}\eta(\rho_j - \rho_{j-1}),
+\qquad \rho_0 = \rho_p = 0.
+$$ {#eq-gap-shift}
+The shift absorbs the total-variation gradient, so a single PAVA call on
+$\tilde{y}$ returns the exact minimiser of @eq-gap-pava in $O(p \log p)$
+time; the solution is piecewise constant, as for any isotonic fit.
+
+The effect of @eq-gap-pava is adaptive: on a Bai--Silverstein population,
+the large positive LOO gaps between the three plateaus drive
+$\rho_j \approx 0$ at the boundaries, preserving the step structure,
+while the small within-plateau gaps (including negative ones from
+monotonicity violations) drive $\rho_j \geq 1$, triggering pooling. On
+a smooth population, all LOO gaps are roughly equal to the median, so
+the penalty is approximately uniform and the output resembles a smooth
+fit.
+
+```{python}
+#| label: fig-gap-rationale
+#| fig-cap: >
+#|   Mechanism of gap-weighted pooling on a synthetic three-plateau population
+#|   ($p = 30$). **Top:** Noisy LOO eigenvalues (gray circles) against the true
+#|   population spectrum (black steps). Monotonicity violations are marked with
+#|   red triangles. **Middle:** Gap weights $\rho_j$ computed from LOO eigengaps
+#|   via Equation 22. Values above the dashed line at $\rho = 1$ correspond to
+#|   negative gaps (violations) that receive extra pooling pressure; values near
+#|   zero correspond to large positive gaps between plateaus that resist pooling.
+#|   **Bottom:** Resulting GapPAVA-LOO estimate (blue line) overlaid on the
+#|   population truth. The estimator preserves sharp transitions at plateau
+#|   boundaries (where $\rho_j \approx 0$) while pooling aggressively within
+#|   plateaus (where $\rho_j \geq 1$), recovering the step structure without
+#|   over-smoothing. Compare with standard PAVA, which would pool across the
+#|   boundary violations and blur the plateaus together.
+#| fig-width: 8.0
+#| fig-height: 7.5
+
+import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+
+# Self-contained PAVA implementation (no sklearn dependency)
+def _pava_nonincreasing(y):
+    """Pool-adjacent-violators for non-increasing order."""
+    n = len(y)
+    out = np.empty(n)
+    # blocks[k] = (start_index, end_index_exclusive, block_value)
+    blocks = []
+    for i in range(n):
+        blocks.append((i, i + 1, y[i]))
+        while len(blocks) >= 2 and blocks[-2][2] < blocks[-1][2]:
+            s1, e1, v1 = blocks.pop()
+            s0, e0, v0 = blocks.pop()
+            new_val = (v0 * (e0 - s0) + v1 * (e1 - s1)) / (e1 - s0)
+            blocks.append((s0, e1, new_val))
+    for s, e, v in blocks:
+        out[s:e] = v
+    return out
+
+# Define output directory locally so this chunk is self-contained
+FIG = Path("figures")
+FIG.mkdir(exist_ok=True)
+
+rng = np.random.default_rng(42)
+p_demo = 30
+
+# Synthetic three-plateau population
+pop_eigs = np.concatenate([
+    np.full(8, 8.0), np.full(10, 3.0), np.full(12, 1.0)
+])
+
+# Noisy LOO eigenvalues (NOT sorted, so violations are visible)
+loo_noisy = pop_eigs + rng.normal(0, 0.6, p_demo)
+loo_noisy = np.maximum(loo_noisy, 0.1)
+
+# LOO eigengaps and gap weights
+loo_gaps = loo_noisy[:-1] - loo_noisy[1:]
+sg = float(np.median(np.abs(loo_gaps))) + 1e-12
+rho_demo = np.exp(-loo_gaps / sg)
+
+# Simulate GapPAVA output via shifted PAVA
+eta = 0.1 * np.std(loo_noisy)
+rho_padded = np.concatenate([[0], rho_demo, [0]])
+shifted = loo_noisy + 0.5 * eta * (rho_padded[1:] - rho_padded[:-1])
+
+# Isotonic regression (PAVA) on shifted target using pure numpy
+gappava_output = _pava_nonincreasing(shifted)
+
+js = np.arange(1, p_demo + 1)
+
+fig, (ax1, ax2, ax3) = plt.subplots(
+    3, 1, figsize=(8.0, 7.5), height_ratios=[3, 1.5, 3],
+    sharex=True, gridspec_kw={"hspace": 0.12}
+)
+
+# --- Top panel: Noisy LOO input ---
+ax1.step(js, pop_eigs, where="mid", color="black", linewidth=2.0,
+         label="Population", zorder=5)
+ax1.scatter(js, loo_noisy, color="gray", s=25, alpha=0.7, zorder=3,
+            label="LOO estimates")
+violations = np.where(loo_gaps < 0)[0]
+ax1.scatter(violations + 1, loo_noisy[violations], marker="v", color="red",
+            s=40, zorder=6, label=f"Violations ({len(violations)})")
+ax1.set_ylabel("Eigenvalue")
+ax1.legend(fontsize=7, loc="upper right")
+ax1.grid(True, alpha=0.3)
+ax1.set_title("Noisy LOO eigenvalues (input)")
+
+# --- Middle panel: Gap weights ---
+colors = ["tomato" if r > 1.0 else "steelblue" for r in rho_demo]
+ax2.bar(np.arange(1, p_demo), rho_demo, width=0.7, color=colors,
+        alpha=0.6, edgecolor=colors)
+ax2.axhline(1.0, color="gray", linestyle="--", linewidth=0.8,
+            label=r"$\rho = 1$ (violation threshold)")
+ax2.set_ylabel(r"$\rho_j$")
+ax2.legend(fontsize=7, loc="upper right")
+ax2.grid(True, alpha=0.3)
+ax2.set_title("Gap weights from LOO eigengaps")
+
+# --- Bottom panel: GapPAVA output ---
+ax3.step(js, pop_eigs, where="mid", color="black", linewidth=2.0,
+         label="Population", zorder=5)
+ax3.step(js, gappava_output, where="mid", color="#2171b5", linewidth=2.0,
+         label="GapPAVA-LOO", zorder=4)
+ax3.set_xlabel("Eigenvalue index $j$")
+ax3.set_ylabel("Eigenvalue")
+ax3.legend(fontsize=7, loc="upper right")
+ax3.grid(True, alpha=0.3)
+ax3.set_title("GapPAVA-LOO estimate (output)")
+
+plt.savefig(FIG / "gap_rationale.png", dpi=180, bbox_inches="tight")
+plt.show()
+```
+
+## GapHybrid (ablation) {#sec-gaphybrid}
+
+A natural question is whether mixing the LOO target with a parametric
+anchor can reduce variance under Gaussian sampling. GapHybrid does this:
+it forms a weighted average of the NLW and LOO eigenvalue sequences
+before applying gap-weighted PAVA. The full specification and results
+appear in @sec-app-ablations. In brief, GapHybrid gains 1--4 PRIAL
+points under Gaussian sampling but degrades substantially under
+heavy-tailed and contaminated distributions, inheriting NLW's
+sensitivity to spectral calibration. Because this paper's contribution
+is a distribution-free estimator, we treat GapHybrid as an ablation
+rather than a recommended method.
+
+
+# Theoretical Properties {#sec-theory}
+
+## Computational complexity
+
+The full pipeline for PAVA-LOO runs in $O(np^2 + p \log p)$ time and
+$O(p^2)$ space: $O(np^2)$ for the LOO eigenvalue computation via
+rank-one updates, and $O(p \log p)$ for the PAVA step. GapPAVA-LOO has
+the same complexity, since the gap computation from @eq-eigengap is
+$O(p)$.
+
+## Distribution-free properties of the LOO target
+
+Proposition 1 establishes that the LOO eigenvalues are conditionally
+unbiased estimators of the population variance along the LOO
+eigendirections $w_{-i,j}$ (not the plug-in eigenvectors $u_j$; see
+@sec-mismatch). Proposition 2 shows that trace preservation holds
+exactly in finite samples. Neither result requires any distributional
+assumption beyond the existence of second moments.
+
+These properties are necessary but not sufficient for the empirical
+robustness observed in @sec-experiments. Conditional unbiasedness of the
+LOO target does not by itself imply low risk, minimax robustness, or
+stable performance under heavy tails. It does, however, mean that the
+PAVA projection starts from a target whose expected value is the correct
+directional variance regardless of the sampling distribution, unlike the
+NLW oracle eigenvalues, which are derived from a spectral-limit
+approximation that may be inaccurate at finite sample sizes under
+distributional misspecification.
+
+## Bias--variance trade-off of monotone pooling
+
+The LOO step and the PAVA step play opposite roles in a finite-sample
+risk decomposition, and reading them together explains the
+population-dependent pattern of the experiments. Decompose the risk of an
+eigenvalue estimate in the usual way, into squared bias plus variance.
+
+The raw LOO target sits at one extreme. By Proposition 1 it is
+conditionally unbiased for the directional variance, but it is
+high-variance: each $\hat{\lambda}_j^{\mathrm{LOO}}$ is an average of $n$
+squared projections whose spread does not vanish as $p$ grows, and
+adjacent ranks routinely cross, violating monotonicity. Used directly as
+a plug-in it inherits this variance.
+
+PAVA trades a controlled bias for a large variance reduction. Pooling $K$
+adjacent noisy LOO values into one block replaces $K$ estimates by their
+mean, cutting that block's variance by a factor of order $K$. The price
+is a monotonicity (pooling) bias: where the true directional-variance
+sequence is not flat, forcing a block to a common value displaces each
+member from its target. This bias is bounded by the within-block spread
+of the true sequence and is exactly zero on a plateau. Isotonic
+regression adapts the amount of pooling to the data
+[@robertson1988order; @barlow1972statistical], so the bias it pays is
+only as large as the local departure from monotonicity.
+
+This decomposition predicts the empirical ordering. On plateau-structured
+populations (Bai--Silverstein, Factor) the truth is piecewise constant,
+the pooling bias is near zero, and the variance reduction is realised as a
+near-pure gain --- PAVA-LOO leads. On smooth populations (AR(1), Smooth)
+the truth has no plateaus, monotone pooling incurs a genuine bias, and
+PAVA-LOO is competitive but no longer dominant. GapPAVA-LOO targets
+exactly this bias term: by relaxing the pooling penalty where the sample
+eigengaps are large (@sec-gap-weighted) it pools only where a plateau is
+plausible, keeping most of PAVA's variance reduction while shrinking the
+bias on smooth spectra --- which is what moves it between PAVA-LOO and NLW
+on the smooth populations in @sec-gaussian. A sharp finite-$c$ statement
+of this trade-off, quantifying the pooling bias against the per-rank LOO
+variance as a function of the spectral gaps, is the natural next
+theoretical step.
+
+## Convergence rate against the oracle
+
+[PLACEHOLDER: asymptotic rate result.] A rigorous statement of the
+rate at which the PAVA-LOO estimator approaches the finite-sample oracle
+$\Sn$ as $p, n \to \infty$ with $p/n \to c$ is left for future work.
+The empirical convergence behaviour is consistent with the NLW rate
+established in @ledoit2020analytical [Theorem 3.1] under Gaussian
+sampling.
+
+
+# Experiments {#sec-experiments}
+
+## Setup
+
+We evaluate all estimators on five benchmark population covariance
+structures, a grid of six concentration ratios $c = p/n \in \{0.10, 0.30,
+0.50, 0.95, 1.10, 2.00\}$, and three sampling distributions. The primary
+experiments use dimension $p = 40$ with at least 1000 replicates per
+cell (population $\times$ $c$ $\times$ distribution). To verify that the
+results are not driven by finite-sample effects at small $p$, we repeat
+the benchmark at $p \in \{100, 200, 500\}$. [PLACEHOLDER: higher-$p$
+results. These runs are computationally feasible ($O(np^2)$ per
+replicate) but require wall-clock time; results will be added before
+submission.] The concentration ratio $c$ is varied by changing the
+sample size $n = p/c$ while holding $p$ fixed.
+
+```{python}
+#| label: fig-spectra
+#| fig-cap: "Eigenvalue spectra of the five benchmark populations at dimension
+#|   $p = 40$. Horizontal axis: eigenvalue rank $j$. Vertical axis: population
+#|   eigenvalue $\\theta_j$."
+#| fig-width: 10.0
+#| fig-height: 3.2
+
+P_FIG = 40
+def bs_spectrum():
+    return np.concatenate([np.full(16, 10.0), np.full(16, 3.0), np.full(8, 1.0)])
+def ar1_spectrum(rho=0.7):
+    Sig = np.fromfunction(lambda i, j: rho ** np.abs(i - j), (P_FIG, P_FIG))
+    return np.linalg.eigvalsh(Sig)[::-1]
+def linear_spectrum():
+    return np.linspace(10.0, 1.0, P_FIG)
+def factor_spectrum():
+    return np.concatenate([np.full(5, 20.0), np.full(P_FIG - 5, 1.0)])
+def smooth_spectrum():
+    j = np.arange(P_FIG)
+    s = np.exp(-3.0 * j / (P_FIG - 1))
+    return 10.0 * s / s[0]
+
+panels = [
+    ("Bai--Silverstein", bs_spectrum()),
+    ("AR(1)", ar1_spectrum()),
+    ("Linear ramp", linear_spectrum()),
+    ("Factor + noise", factor_spectrum()),
+    ("Smooth", smooth_spectrum()),
+]
+fig, axes = plt.subplots(1, 5, figsize=(10.0, 3.2), sharey=True)
+rank = np.arange(1, P_FIG + 1)
+for ax, (name, eigs) in zip(axes, panels):
+    ax.plot(rank, eigs, marker="o", markersize=3, linewidth=1.0, color="#1f4e79")
+    ax.set_title(name, fontsize=9, fontweight="bold")
+    ax.set_xlim(0, P_FIG + 1); ax.set_ylim(-0.5, 22.0)
+    ax.grid(True, alpha=0.3, linestyle=":"); ax.set_axisbelow(True)
+    ax.set_xlabel("Rank $j$", fontsize=8)
+axes[0].set_ylabel(r"$\theta_j$", fontsize=9)
+plt.tight_layout()
+plt.savefig(FIG / "population_spectra.png", dpi=180, bbox_inches="tight"); plt.show()
+```
+
+## Populations
+
+The five benchmark populations (@fig-spectra) are chosen to represent
+qualitatively different spectral structures.
+
+(a) Bai--Silverstein: $\theta_j = 10$ for $j = 1, \ldots, 16$;
+$\theta_j = 3$ for $j = 17, \ldots, 32$; $\theta_j = 1$ for
+$j = 33, \ldots, 40$. Three discrete plateaus with condition number
+$\theta_1 / \theta_p = 10$. This structure tests the ability of
+estimators to recover flat segments.
+
+(b) AR(1): $\Sigma_{ij} = 0.7^{|i-j|}$ for $i, j = 1, \ldots, p$,
+where $\Sigma_{ij}$ denotes the $(i,j)$ entry of the population
+covariance. The eigenvalues decay smoothly and approximately
+exponentially. This structure tests estimators on smooth spectra
+where aggressive pooling is harmful.
+
+(c) Linear ramp: $\theta_j = 10 - 9(j-1)/(p-1)$ for $j = 1,
+\ldots, p$. Strictly monotone linear decay. A simple baseline
+spectrum with no plateau or spike structure.
+
+(d) Factor + noise: $\theta_j = 20$ for $j = 1, \ldots, 5$;
+$\theta_j = 1$ for $j = 6, \ldots, 40$. Five dominant factors above
+a flat noise floor. The spike eigenvalues exceed the
+Baik--Ben Arous--P\'{e}ch\'{e} (BBP) threshold at every $c$ in our
+grid. This is the population on which POET is expected to perform
+best.
+
+(e) Smooth: $\theta_j = 10 \exp(-3j/(p-1))$ for $j = 1, \ldots, p$.
+Exponential decay with no plateau structure.
+
+All populations are subjected to a Haar-random orthogonal rotation so
+that no estimator can exploit the canonical coordinate basis.
+
+## Sampling distributions {#sec-sampling-dists}
+
+Gaussian. The observations are drawn from the multivariate normal
+distribution $\mathcal{N}(0, \Sigma)$.
+
+Multivariate-$t$ ($\nu = 5$). The observations are drawn from the
+multivariate-$t$ distribution with $\nu = 5$ degrees of freedom and scale
+matrix chosen so that the population covariance equals $\Sigma$. This
+distribution has heavier tails than the Gaussian, with marginal kurtosis
+$3(\nu - 2)/(\nu - 4) = 9$ (compared to 3 for the Gaussian). The
+increased kurtosis produces occasional extreme observations that inflate
+sample eigenvalues beyond what the Marchenko--Pastur law predicts.
+
+Tukey--Huber contamination ($\varepsilon = 0.1$, $k = 9$). Each
+observation is drawn from a mixture: with probability $1 - \varepsilon =
+0.9$ from $\mathcal{N}(0, \Sigma_0)$ and with probability $\varepsilon
+= 0.1$ from $\mathcal{N}(0, k^2 \Sigma_0)$, where $k = 9$ and
+$\Sigma_0$ is chosen so that the overall population covariance of the
+mixture equals $\Sigma$. The contaminating component introduces outliers
+whose magnitude is $k = 9$ times that of the clean observations.
+
+## Estimators compared
+
+We report nine estimators in the primary comparison. The seven established baselines are: Sample
+(the raw sample covariance $S$), Linear LW
+[@ledoit2004wellconditioned], OAS [@chen2010shrinkage], Schafer--Strimmer
+[@schafer2005shrinkage], NLW [@ledoit2020analytical], POET
+[@fan2013large], and a robust baseline: Tyler--LW, the
+regularised Tyler's M-estimator [@tyler1987distribution; @chen2011robust].
+Tyler's M-estimator is the maximum-likelihood shape matrix under
+elliptical distributions and is designed for heavy-tailed data; its
+inclusion ensures the comparison is not limited to Gaussian-calibrated
+baselines. Following @chen2011robust, the fixed-point iteration is
+regularised toward a scaled identity with intensity $\beta = 0.01$ for
+$c < 1$ and $\beta = 1 - 1/c + 0.01$ for $c \ge 1$, then trace-rescaled so
+that $\operatorname{tr}(\hat{M}) = \operatorname{tr}(S)$. The two novel
+estimators in the primary comparison are PAVA-LOO and GapPAVA-LOO.
+Results for four ablation estimators --- GapHybrid (NLW-anchored),
+Mono(PCA+LOO), Hybrid(NLW+LOO), and Rerank --- appear in
+@sec-app-ablations.
+
+## Implementation and validation {#sec-validation}
+
+Every baseline with a maintained R package by the original authors is
+called from that package: `nlshrink::linshrink_cov` for Linear LW,
+`nlshrink::nlshrink_cov` for NLW, `corpcor::cov.shrink` for Strimmer,
+and `POET::POET` for POET. Only the novel methods and OAS (closed-form
+expression from eq.~23 of @chen2010shrinkage) are implemented in Python.
+The benchmark is orchestrated in `simulations.qmd`: for each replicate,
+canonical comparators run as native R calls and novel methods run
+through `reticulate` into our Python implementation.
+
+To validate our implementation, we reproduce Table 1 of
+@ledoit2012nonlinear and Table 2 of @ledoit2020analytical.
+
+```{python}
+#| label: tbl-validation
+#| tbl-cap: "Reproduction of Table 1 from Ledoit and Wolf (2012) and Table 2
+#|   from Ledoit and Wolf (2020). Differences from published values are within
+#|   Monte Carlo error."
+
+if VALIDATION is not None:
+    rows = []
+    for key, label in [("lw2012_table1", "LW2012 Table 1"),
+                       ("lw2020_table2", "LW2020 Table 2")]:
+        block = VALIDATION[key]
+        for loss_label, prial_key in [("Frobenius", "prial_fr"),
+                                      ("Min-var", "prial_mv")]:
+            prials = block[prial_key]
+            rows.append({
+                "Source": label, "Loss": loss_label,
+                "Linear LW": prials.get("Linear", np.nan),
+                "NLW (2020)": prials.get("Analytical", np.nan),
+            })
+    Markdown(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".1f"))
+else:
+    Markdown("*Validation data not available.*")
+```
+
+## Gaussian results {#sec-gaussian}
+
+```{python}
+#| label: fig-gaussian-prial-grid
+#| fig-cap: "Frobenius PRIAL across concentration ratio $c = p/n$ for each
+#|   population under Gaussian sampling ($p = 40$, 1000+ replicates per cell).
+#|   Higher is better; $\\mathrm{PRIAL} = 100$ corresponds to the
+#|   finite-sample oracle $S^*_n$."
+#| fig-width: 12.0
+#| fig-height: 8.0
+
+fig, axes = plt.subplots(2, 3, figsize=(12.0, 8.0))
+axes = axes.flatten()
+for idx, pop in enumerate(POPULATIONS):
+    prial_plot(pop, "fr", "gaussian", ax=axes[idx])
+axes[-1].set_visible(False)
+plt.tight_layout()
+plt.savefig(FIG / "gaussian_prial_grid.png", dpi=180, bbox_inches="tight"); plt.show()
+```
+
+```{python}
+#| label: tbl-gaussian-summary
+#| tbl-cap: "Cross-population mean Frobenius PRIAL (\\%) under Gaussian
+#|   sampling, averaged across all six values of $c$."
+
+gm = grand_mean_prial("gaussian", "fr")
+if gm:
+    rows = []
+    for pop in POPULATIONS:
+        df = prial_table(pop, "fr", "gaussian")
+        if df.empty:
+            continue
+        drop = [c for c in ("c",) + CONSTANT_COLS if c in df.columns]
+        means = df.drop(columns=drop).mean(axis=0)
+        row = {"Population": POP_LABELS[pop]}
+        row.update(means.to_dict())
+        rows.append(row)
+    Markdown(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".1f"))
+else:
+    Markdown("*Gaussian benchmark data not available.*")
+```
+
+Under Gaussian sampling, NLW leads or ties on most populations,
+benefiting from the correctly calibrated Marchenko--Pastur kernel.
+PAVA-LOO dominates on plateau-structured populations (Bai--Silverstein,
+Factor) where the monotone-pooling prior matches the spectral shape, and
+trails on smooth populations (AR(1), Smooth) where PAVA pools too
+aggressively. GapPAVA-LOO sits between PAVA-LOO and NLW, demonstrating
+that gap-weighting successfully reduces unnecessary pooling. The MV loss
+ranking mirrors the Frobenius ranking.
+
+```{python}
+#| label: fig-eig-gaussian
+#| fig-cap: "Mean shrinkage eigenvalues under Gaussian sampling ($c = 0.5$,
+#|   $p = 40$, 200 replicates). Black line: population eigenvalues.
+#|   Gray dashed: mean sample eigenvalues. Colored lines: estimator output."
+#| fig-width: 11.0
+#| fig-height: 4.0
+
+fig, axes = plt.subplots(1, 2, figsize=(11.0, 4.0))
+eigenspectrum_panel("gaussian", pops=["BS", "AR1"], c_val=0.5, ax=axes)
+plt.tight_layout()
+plt.savefig(FIG / "eig_gaussian.png", dpi=180, bbox_inches="tight"); plt.show()
+```
+
+## Non-Gaussian results {#sec-non-gaussian}
+
+We now evaluate all estimators under two non-Gaussian sampling regimes.
+The LOO construction (@eq-loo-def) makes no distributional assumptions
+beyond finite second moments (Proposition 1). NLW's kernel is calibrated
+to the Marchenko--Pastur spectral limit; under heavy tails or
+contamination, the empirical spectral distribution at finite $n$ departs
+from this limit, degrading the kernel's accuracy.
+
+### Multivariate-$t$ ($\nu = 5$) {#sec-t5}
+
+```{python}
+#| label: fig-t5-prial-grid
+#| fig-cap: "Frobenius PRIAL across $c$ under multivariate-$t$ ($\\nu = 5$)
+#|   sampling ($p = 40$, 1100+ replicates per cell)."
+#| fig-width: 12.0
+#| fig-height: 8.0
+
+fig, axes = plt.subplots(2, 3, figsize=(12.0, 8.0))
+axes = axes.flatten()
+for idx, pop in enumerate(POPULATIONS):
+    prial_plot(pop, "fr", "t5", ax=axes[idx])
+axes[-1].set_visible(False)
+plt.tight_layout()
+plt.savefig(FIG / "t5_prial_grid.png", dpi=180, bbox_inches="tight"); plt.show()
+```
+
+```{python}
+#| label: tbl-t5-summary
+#| tbl-cap: "Cross-population mean Frobenius PRIAL (\\%) under multivariate-$t$
+#|   ($\\nu = 5$) sampling, averaged across all six values of $c$."
+
+gm_t5 = grand_mean_prial("t5", "fr")
+if gm_t5:
+    rows = []
+    for pop in POPULATIONS:
+        df = prial_table(pop, "fr", "t5")
+        if df.empty:
+            continue
+        drop = [c for c in ("c",) + CONSTANT_COLS if c in df.columns]
+        means = df.drop(columns=drop).mean(axis=0)
+        row = {"Population": POP_LABELS[pop]}
+        row.update(means.to_dict())
+        rows.append(row)
+    Markdown(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".1f"))
+else:
+    Markdown("*t5 benchmark data not available.*")
+```
+
+Under multivariate-$t$ sampling (@tbl-t5-summary), the ranking changes.
+NLW's grand-mean Frobenius PRIAL drops relative to Gaussian, while
+PAVA-LOO and GapPAVA-LOO remain at approximately the same level.
+
+```{python}
+#| label: fig-eig-t5
+#| fig-cap: "Mean shrinkage eigenvalues under multivariate-$t$ ($\\nu = 5$)
+#|   sampling ($c = 0.5$, $p = 40$, 200 replicates)."
+#| fig-width: 11.0
+#| fig-height: 4.0
+
+fig, axes = plt.subplots(1, 2, figsize=(11.0, 4.0))
+eigenspectrum_panel("t5", pops=["BS", "AR1"], c_val=0.5, ax=axes)
+plt.tight_layout()
+plt.savefig(FIG / "eig_t5.png", dpi=180, bbox_inches="tight"); plt.show()
+```
+
+### Tukey--Huber contamination {#sec-contam}
+
+```{python}
+#| label: fig-contam-prial-grid
+#| fig-cap: "Frobenius PRIAL across $c$ under Tukey--Huber contamination
+#|   ($\\varepsilon = 0.1$, $k = 9$, $p = 40$, 1000+ replicates per cell)."
+#| fig-width: 12.0
+#| fig-height: 8.0
+
+fig, axes = plt.subplots(2, 3, figsize=(12.0, 8.0))
+axes = axes.flatten()
+for idx, pop in enumerate(POPULATIONS):
+    prial_plot(pop, "fr", "contam", ax=axes[idx])
+axes[-1].set_visible(False)
+plt.tight_layout()
+plt.savefig(FIG / "contam_prial_grid.png", dpi=180, bbox_inches="tight"); plt.show()
+```
+
+```{python}
+#| label: tbl-contam-summary
+#| tbl-cap: "Cross-population mean Frobenius PRIAL (\\%) under Tukey--Huber
+#|   contamination, averaged across all six values of $c$."
+
+gm_ct = grand_mean_prial("contam", "fr")
+if gm_ct:
+    rows = []
+    for pop in POPULATIONS:
+        df = prial_table(pop, "fr", "contam")
+        if df.empty:
+            continue
+        drop = [c for c in ("c",) + CONSTANT_COLS if c in df.columns]
+        means = df.drop(columns=drop).mean(axis=0)
+        row = {"Population": POP_LABELS[pop]}
+        row.update(means.to_dict())
+        rows.append(row)
+    Markdown(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".1f"))
+else:
+    Markdown("*Contamination benchmark data not available.*")
+```
+
+Under Tukey--Huber contamination (@tbl-contam-summary), the pattern is
+consistent: NLW's PRIAL drops, while PAVA-LOO and GapPAVA-LOO hold near
+their Gaussian levels. The contamination mechanism (a finite mixture)
+differs from the $t$-distribution, but both produce empirical spectral
+distributions that depart from the Marchenko--Pastur shape at finite $n$.
+
+```{python}
+#| label: fig-eig-contam
+#| fig-cap: "Mean shrinkage eigenvalues under Tukey--Huber contamination
+#|   ($\\varepsilon = 0.1$, $k = 9$, $c = 0.5$, $p = 40$, 200 replicates)."
+#| fig-width: 11.0
+#| fig-height: 4.0
+
+fig, axes = plt.subplots(1, 2, figsize=(11.0, 4.0))
+eigenspectrum_panel("contam", pops=["BS", "AR1"], c_val=0.5, ax=axes)
+plt.tight_layout()
+plt.savefig(FIG / "eig_contam.png", dpi=180, bbox_inches="tight"); plt.show()
+```
+
+## Cross-distribution summary {#sec-cross-dist}
+
+```{python}
+#| label: tbl-headline
+#| tbl-cap: "Grand-mean Frobenius PRIAL (\\%) across five populations and the
+#|   full $c$-grid, by sampling distribution. PAVA-LOO and GapPAVA-LOO are
+#|   stable across all three distributions; NLW degrades under
+#|   misspecification."
+
+rows = []
+for dist in ["gaussian", "t5", "contam"]:
+    gm = grand_mean_prial(dist, "fr")
+    if not gm:
+        continue
+    row = {"Distribution": DIST_LABELS.get(dist, dist)}
+    for est in ["NLW (2020)", "Tyler-LW", "PAVA-LOO", "GapPAVA-LOO"]:
+        row[est] = gm.get(est, np.nan)
+    rows.append(row)
+if rows:
+    Markdown(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".1f"))
+else:
+    Markdown("*Benchmark data not available.*")
+```
+
+@tbl-headline summarises the central empirical result. The LOO-based
+estimators (PAVA-LOO and GapPAVA-LOO) are empirically stable across all
+three sampling regimes while NLW degrades under misspecification. The
+robust Tyler--LW baseline isolates what robustness alone can buy: it is
+competitive under heavy tails and contamination but loses heavily under
+Gaussian sampling, where its purely directional, magnitude-discarding
+estimate forfeits efficiency. GapPAVA-LOO, by contrast, is simultaneously
+robust and Gaussian-competitive --- its robustness is a by-product of the
+distribution-free LOO construction rather than a trade against Gaussian
+efficiency. GapPAVA-LOO is therefore the recommended default when the
+sampling distribution cannot be verified. GapHybrid results appear in
+@sec-app-ablations.
+
+## Statistical significance {#sec-stat-tests}
+
+[PLACEHOLDER: Friedman rank test across all (population, $c$) cells
+with Nemenyi post-hoc critical differences. Needed: per-rep loss arrays
+or per-cell ranks. The test should confirm (a) GapPAVA-LOO and PAVA-LOO
+are significantly better than NLW under multivariate-$t$ and
+contamination, and (b) the NLW--GapPAVA-LOO difference under Gaussian
+sampling is not statistically significant.]
+
+
+# Discussion {#sec-discussion}
+
+**Practical recommendation.** GapPAVA-LOO is the recommended default. It
+matches NLW within a few PRIAL points under Gaussian sampling and
+maintains that level under heavy tails and contamination.
+
+**Source of empirical robustness.** The LOO eigenvalues are unbiased for
+the directional variance along the LOO eigendirections (Proposition 1),
+which holds under any distribution with finite second moments. This alone
+does not guarantee low risk, but it does help explain why the LOO family
+survives heavy tails and contamination where NLW does not --- despite the
+apparent non-robustness of its squared-projection target. The contrast is
+between a *global* and a *local* failure mode. NLW reconstructs the entire
+shrinkage profile from one global object, a kernel estimate of the
+empirical spectral distribution and its Stieltjes transform; a few extreme
+eigenvalues falling outside the Marchenko--Pastur support corrupt the
+bandwidth and thus every shrinkage value at once. The LOO target, by
+contrast, is an average of $n$ per-fold squared projections
+(@eq-loo-def), so a single gross outlier enters a given rank's estimate
+through only *one* of the $n$ folds. Its influence is therefore $O(1/n)$:
+a point whose magnitude is $k = 9$ times a clean observation (so $k^2 =
+81$ on the squared scale that the target uses) inflates that LOO
+eigenvalue by roughly $(k^2 - 1)/n$ --- about $1.3\times$ for $n = 60$ ---
+rather than by the full $81\times$ a per-observation statistic would
+suffer. (In our benchmark the contamination is additionally rescaled so
+the population covariance is exactly $\Sigma$, removing any net trace
+inflation; what remains is the per-fold dilution just described.) PAVA
+then pools this already-diluted bump with its neighbours, attenuating it
+further. The unbiasedness of the target is one ingredient; the per-fold
+dilution and the *locality* of any single outlier's influence are the
+others. A formal minimax-robustness analysis remains open.
+
+**Direction mismatch.** The LOO target estimates variance along
+$w_{-i,j}$ while the plug-in estimator uses $u_j$ (@sec-mismatch).
+Empirically, this mismatch does not degrade performance relative to NLW,
+but a rigorous bound in the $p/n \to c$ regime would strengthen the
+theoretical foundation.
+
+**Limitations.** The estimators are rotation-equivariant: they shrink
+eigenvalues but retain the sample eigenvectors $U$. When $c$ is large
+and signal eigenvalues are weak, the sample eigenvectors are inconsistent
+for the population eigenvectors [@bai2010spectral], and eigenvalue
+shrinkage alone cannot recover $\Sigma$. The LOO procedure produces
+per-fold eigenvectors as a byproduct, which provide a direct diagnostic
+of eigenvector reliability; exploiting this information to improve the
+eigenvectors is a natural extension but beyond the scope of this paper.
+
+
+# Conclusion {#sec-conclusion}
+
+The LOO eigenvalue target provides a nonparametric, rotation-equivariant
+shrinkage input whose conditional unbiasedness for directional variance
+holds under any distribution with finite second moments. PAVA applied to
+this target solves a three-constraint QP automatically (Proposition 3) at
+$O(np^2 + p \log p)$ cost. The gap-weighted variant GapPAVA-LOO is the
+recommended default: it matches NLW under Gaussian sampling and
+maintains that performance under heavy-tailed and contaminated regimes
+where NLW degrades.
+
+Code and data are available at [PLACEHOLDER: repository URL].
+
+# Acknowledgements {.unnumbered}
+
+[PLACEHOLDER: acknowledgements, funding.]
+
+\appendix
+
+# QP-PAVA Equivalence Proof {#sec-app-qp-pava}
+
+We prove Proposition 3: that $\mathrm{PAVA}(\hat{\lambda}^{\mathrm{LOO}})$
+solves the quadratic program @eq-qp.
+
+**[PLACEHOLDER: Full proof. The argument proceeds in three steps.
+
+Step 1 (Monotone projection). PAVA returns the $L_2$ projection of
+$\hat{\lambda}^{\mathrm{LOO}}$ onto the non-increasing cone
+$\mathcal{C} = \{d \in \R^p : d_1 \geq d_2 \geq \cdots \geq d_p\}$.
+That is, $\mathrm{PAVA}(\hat{\lambda}^{\mathrm{LOO}}) = \argmin_{d \in
+\mathcal{C}} \|d - \hat{\lambda}^{\mathrm{LOO}}\|_2^2$. This is the
+standard isotonic regression result [@barlow1972statistical].
+
+Step 2 (Trace preservation). PAVA preserves the sum of any contiguous
+block of its input: if indices $\{a, a+1, \ldots, b\}$ are pooled into a
+single block, the block's constant value is the average of the inputs
+$\hat{\lambda}_a^{\mathrm{LOO}}, \ldots, \hat{\lambda}_b^{\mathrm{LOO}}$.
+Summing over all blocks recovers the total input sum. Since
+$\sum_j \hat{\lambda}_j^{\mathrm{LOO}} = \trace(S)$ by Proposition 2, the
+PAVA output satisfies $\sum_j d_j^* = \trace(S)$.
+
+Step 3 (Non-negativity). Each LOO eigenvalue is a sum of squares:
+$\hat{\lambda}_j^{\mathrm{LOO}} = \frac{1}{n} \sum_{i=1}^n
+(w_{-i,j}^\top x_i)^2 \geq 0$ unconditionally, regardless of the
+concentration ratio $c = p/n$. Since PAVA block averages are averages of
+non-negative inputs, the PAVA output $d_j^* \geq 0$ for all $j$. The
+non-negativity constraint in @eq-qp is therefore satisfied automatically
+by the unconstrained isotonic projection.]**
+
+# Algorithm Pseudocode {#sec-algorithms}
+
+## PAVA-LOO
+
+\begin{algorithm}
+\caption{PAVA-LOO covariance shrinkage}
+\begin{algorithmic}[1]
+\Require Centered data matrix $X \in \R^{n \times p}$
+\Ensure Shrinkage estimator $\hat{\Sigma} = U \, \diag(d) \, U^\top$
+\State Compute sample covariance $S = X^\top X / n$ and its
+  eigendecomposition $S = U \Lambda U^\top$ with
+  $\lambda_1^S \geq \cdots \geq \lambda_p^S$
+\State \textbf{for} $i = 1, \ldots, n$ \textbf{do}
+\State \quad Compute LOO covariance $S_{-i}$ via rank-one downdate
+\State \quad Compute eigenvectors $w_{-i,1}, \ldots, w_{-i,p}$ of $S_{-i}$
+\State \quad Accumulate $(w_{-i,j}^\top x_i)^2$ for each $j$
+\State \textbf{end for}
+\State $\hat{\lambda}_j^{\mathrm{LOO}} \leftarrow \frac{1}{n}
+  \sum_{i=1}^n (w_{-i,j}^\top x_i)^2$ for each $j = 1, \ldots, p$
+\State $d \leftarrow \mathrm{PAVA}(\hat{\lambda}_1^{\mathrm{LOO}},
+  \ldots, \hat{\lambda}_p^{\mathrm{LOO}})$
+  \Comment{isotonic regression, non-increasing order}
+\State \Return $\hat{\Sigma} = U \, \diag(d_1, \ldots, d_p) \, U^\top$
+\end{algorithmic}
+\end{algorithm}
+
+## GapPAVA-LOO
+
+[PLACEHOLDER: pseudocode for GapPAVA-LOO (gap-weighted PAVA with LOO
+targets). The key difference from Algorithm 1 is that the isotonic
+regression in step 8 uses weights $w_j$ inversely proportional to the
+eigengap $\Delta_j^S = \lambda_j^S - \lambda_{j+1}^S$, giving less
+influence to eigenvalues in the spectral bulk where ordering violations
+are expected from noise.]
+
+# Supplementary Estimator Ablations {#sec-app-ablations}
+
+This appendix reports results for four variant estimators that provide
+ablation evidence for understanding the sources of performance.
+
+**GapHybrid** mixes the LOO target with the analytic NLW eigenvalues
+before applying gap-weighted PAVA. The mixed target is
+$\hat{\lambda}_j^{\mathrm{mix}} = \alpha \hat{\lambda}_j^{\mathrm{NLW}}
++ (1-\alpha) \hat{\lambda}_j^{\mathrm{LOO}}$, where $\alpha$ is an
+empirical-Bayes weight proportional to the LOO variance divided by the
+squared NLW--LOO discrepancy (clipped to $[0,1]$). Under Gaussian
+sampling, GapHybrid gains 1--4 PRIAL points over GapPAVA-LOO by
+leveraging NLW's correctly calibrated kernel. Under heavy-tailed and
+contaminated sampling, GapHybrid degrades in proportion to $\alpha$,
+inheriting NLW's sensitivity to spectral calibration. This confirms that
+the LOO target's distribution-free property is what drives the
+robustness of PAVA-LOO and GapPAVA-LOO --- mixing in a
+distribution-dependent component erodes it.
+
+**Mono(PCA+LOO)** replaces the NLW anchor in GapHybrid with the raw
+sample eigenvalues $\lambda_j^S$, applying monotone projection to the
+LOO target alone. This isolates the contribution of the isotonic
+projection step without any parametric anchor.
+
+**Hybrid(NLW+LOO)** anchors to the NLW shrinkage eigenvalues but applies
+uniform (non-gap-weighted) isotonic regression. This isolates the
+contribution of NLW's parametric target without the adaptive pooling of
+the gap-weighting mechanism.
+
+**Rerank** reorders the sample eigenvectors to match the LOO eigenvalue
+ranking instead of pooling within isotonic blocks. This tests whether the
+sample eigenvector ordering (determined by the biased sample eigenvalues)
+is a significant source of error that could be corrected by the LOO
+ranking.
+
+[PLACEHOLDER: PRIAL tables for Mono(PCA+LOO), Hybrid(NLW+LOO), and
+Rerank across all three distributions, five populations, six $c$ values.
+Data is already in the benchmark JSONs --- these estimators are computed
+in every simulation run. Format: same grid layout as the main
+experiments in @sec-experiments.]
+
+# References {.unnumbered}
+
+::: {#refs}
+:::

@@ -1,0 +1,56 @@
+# =====================================================================
+#  Binaries & generated files — excluded to keep the repo to source +
+#  data, and to avoid OneDrive online-only (dehydrated) read failures.
+# =====================================================================
+
+# Copyrighted reference papers — must NOT be redistributed
+/Key references/
+*.pdf
+
+# Archives / office docs / large binaries
+*.zip
+*.docx
+*.pptx
+
+# Generated documents (regenerate from .qmd source)
+*.tex
+*.html
+*.aux
+*.log
+*.synctex.gz
+
+# Quarto render artifacts
+/.quarto/
+**/_freeze/
+*_files/
+*_cache/
+/paper/figure-pdf/
+/paper/mediabag/
+/paper/figures/
+
+# Tutorial media (binary images; regenerated/optional)
+/tutorial_media/
+
+# Large raw simulation byproducts (per-rep eigenvalue matrices)
+*_raw.rds
+
+# Build/temp data (atomic-write temps and backups from long runs)
+*.tmp
+*.tmp.*
+*.bak
+*.rds.tmp.*
+
+# Notebook checkpoints
+.ipynb_checkpoints/
+
+# Python / R
+__pycache__/
+*.pyc
+.Rhistory
+.RData
+.Rproj.user/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+desktop.ini

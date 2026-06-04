@@ -1,0 +1,521 @@
+---
+title: "Stability-Weighted Eigenvalue Shrinkage"
+subtitle: "StabPAVA-LOO and StabGapPAVA-LOO — Theory, Implementation, and Pilot Results"
+author: "Matt D. M. Pawley, Cameron Walker, Michael O'Sullivan"
+date: last-modified
+format:
+  pdf:
+    toc: true
+    number-sections: true
+    geometry: margin=2.5cm
+    keep-tex: true
+    cite-method: natbib
+    include-in-header:
+      text: |
+        \usepackage{amsmath, amssymb}
+        \usepackage{booktabs}
+execute:
+  echo: true
+  warning: false
+  message: false
+---
+
+## About this document {.unnumbered}
+
+This document introduces two new covariance shrinkage estimators that extend the
+PAVA-LOO pipeline described in the QP shrinkage tutorial. Both estimators use the
+$n$ per-fold eigenvector matrices $\{V_{-i}\}$ produced as a byproduct of the
+LOO loop to measure how reliably each PCA axis points in the same direction under
+perturbation. That measurement --- the *conditional stability score* $s_j$ --- becomes
+a per-axis trust weight in the PAVA objective, modulating how aggressively the
+algorithm pools the LOO eigenvalue target for each axis.
+
+The document is structured as follows. Sections 1--4 develop the theory. Section 5
+gives the Python implementations: the conditional stability score is the only new
+routine, while the leave-one-out eigenvalue construction, the (now weighted) PAVA
+projection, and the reconstruction are imported unchanged from the production
+pipeline (`estimators_v2.py`). With uniform weights the two new estimators reduce
+to the existing `PAVA-LOO` exactly --- a property the implementation asserts at
+render time --- so any difference in the pilot is attributable to the stability
+weighting alone. Section 6 presents a pilot benchmark
+on the Bai--Silverstein population under multivariate-$t$ ($\mathrm{df}=5$) sampling
+at $c=0.1$, comparing the new estimators against the full existing pipeline.
+
+---
+
+## The LOO loop and its three outputs {#sec-objects}
+
+The QP pipeline constructs three distinct objects from the same data. A brief
+recap is given here for self-containment.
+
+**Object 1** is the full-sample covariance $\hat{\Sigma} = V \Lambda V^\top$. Its
+eigenvalues are biased; its eigenvectors are kept fixed throughout the pipeline.
+
+**Object 2** is the LOO eigenvalue vector $\lambda^{\text{LOO}}$, the shrinkage
+target. For each fold $i$, project the held-out point $x_i$ onto the LOO basis
+$V_{-i}$ and record the scalar score $z_{i,j} = v_{j,-i}^\top x_i$. The LOO
+eigenvalue is the variance of those scores across folds:
+$$
+\lambda_j^{\text{LOO}} = \operatorname{Var}_i[z_{i,j}]
+= \frac{1}{n-1}\sum_{i=1}^n (z_{i,j} - \bar{z}_j)^2.
+$$
+This is approximately unbiased for the population variance along axis $j$ because
+$V_{-i}$ is estimated without $x_i$. Standard PAVA-LOO feeds $\lambda^{\text{LOO}}$
+into a uniform-weight PAVA step and uses the result as the corrected eigenvalue
+spectrum.
+
+**Object 3** is the set of $n$ LOO eigenvector matrices $\{V_{-i}\}$, a byproduct
+of the same loop. Standard PAVA-LOO discards these after computing
+$\lambda^{\text{LOO}}$. The new estimators retain them to measure directional
+stability.
+
+::: {.callout-note}
+## The key idea
+
+Object 2 answers: *how much variance does axis $j$ explain out of sample?*
+Object 3 answers: *how consistently does axis $j$ point in the same direction
+when a single observation is removed?*
+
+The first question determines the shrinkage target. The second determines how
+much that target should be trusted.
+:::
+
+---
+
+## Conditional axis stability {#sec-stability}
+
+### Why conditioning is necessary {#sec-cond-why}
+
+A naive comparison of $v_j$ with $v_{j,-i}$ via raw cosine similarity gives
+misleading stability estimates whenever $\lambda_j \approx \lambda_{j+1}$. Because
+$\hat{\Sigma}_{-i}$ is symmetric, its eigenvectors are always orthogonal --- but
+when two eigenvalues are nearly equal, any orthonormal basis for
+$\operatorname{span}(v_j, v_{j+1})$ is equally valid. Small perturbations rotate
+the pair within that subspace, which a raw cosine comparison detects as instability
+even though the subspace itself has not moved. The signal is an artefact of
+labelling, not of genuine directional change.
+
+Conditioning removes this artefact. The question becomes: *how stable is axis $j$
+after projecting out the directions already captured by $v_1, \dots, v_{j-1}$?*
+
+### The conditional stability score {#sec-sj}
+
+Let $P_j$ denote orthogonal projection into the complement of
+$\operatorname{span}(v_1, \dots, v_{j-1})$, using the full-sample eigenvectors.
+Define the conditional residuals:
+$$
+\tilde{v}_j = \frac{P_j v_j}{\|P_j v_j\|}, \qquad
+\tilde{v}_{j,-i} = \frac{P_j v_{j,-i}}{\|P_j v_{j,-i}\|}.
+$$
+The conditional stability score is then:
+$$
+s_j = \frac{1}{n}\sum_{i=1}^n \left|\tilde{v}_j^\top \tilde{v}_{j,-i}\right|.
+$$
+The absolute value handles sign indeterminacy: eigenvectors are defined up to a
+sign flip, so $v_{j,-i}$ and $-v_{j,-i}$ represent the same direction.
+$s_j \in [0,1]$, with $s_j \approx 1$ indicating an axis whose direction is
+essentially unchanged by any single LOO perturbation, and $s_j \approx 0$
+indicating an axis that rotates substantially across folds.
+
+::: {.callout-note}
+## Definition: conditional stability $s_j$
+
+The mean absolute cosine similarity between the full-sample axis $j$ and its
+$n$ LOO counterparts, assessed in the orthogonal complement of
+$\operatorname{span}(v_1, \dots, v_{j-1})$.
+
+High $s_j$: axis $j$ points consistently regardless of which observation is
+left out. Its LOO eigenvalue target $\lambda_j^{\text{LOO}}$ is reliable.
+
+Low $s_j$: axis $j$ rotates substantially under perturbation. Its LOO target
+conflates directional noise with genuine variance and should be trusted less.
+:::
+
+### Connection to the GapPAVA heuristic {#sec-gap}
+
+Classical perturbation theory (Davis--Kahan / Wedin bounds) gives:
+$$
+\operatorname{stability}(v_j)
+\propto \frac{\lambda_j - \lambda_{j+1}}{\lambda_j + \lambda_{j+1}}.
+$$
+A small eigengap implies instability; GapPAVA-LOO exploits this by increasing
+pooling pressure where gaps are small. The conditional stability score $s_j$ is a
+data-driven version of the same signal: it measures the consequence of spectral
+crowding directly from Object 3 rather than inferring it from the gap. The two
+quantities are correlated but not identical. $s_j$ picks up deviations from the
+perturbation-theory prediction caused by local data geometry --- influential
+observations, anisotropic sampling, heavy tails --- that the eigengap alone cannot
+detect.
+
+### The conditioning-axis sensitivity flag {#sec-flag}
+
+The procedure anchors each comparison to the full-sample leading axes
+$v_1, \dots, v_{j-1}$. If those axes are themselves unstable, the conditioning
+subspace is unreliable and $s_j$ for downstream axes is noisy. We flag this:
+$$
+\texttt{cond\_ok}_j =
+\begin{cases}
+\text{True}  & \text{if } s_k \geq 0.5 \text{ for all } k < j, \\
+\text{False} & \text{otherwise.}
+\end{cases}
+$$
+In practice this flag fires inside the Marčenko--Pastur bulk, where rapid decay
+of $s_j$ was expected anyway. It is a diagnostic, not a hard stop.
+
+---
+
+## The weighted PAVA objective {#sec-wpava}
+
+### From stability scores to weights {#sec-weights}
+
+The stability score $s_j \in [0,1]$ maps to a shrinkage weight $w_j \in (0,1]$.
+The natural default is the linear mapping $w_j = s_j$. A small floor
+$w_j \geq \epsilon$ (typically $\epsilon = 0.05$) prevents any axis from being
+completely ignored, which can destabilise the isotonic regression for axes at the
+boundary of pooled blocks.
+
+### The objective {#sec-objective}
+
+With weights $w_j$ and LOO targets $\lambda^{\text{LOO}}$, the shrinkage step
+becomes a heteroskedastic least-squares problem subject to a monotone constraint:
+$$
+\min_{v_1 \geq v_2 \geq \cdots \geq v_p \geq 0}
+\sum_{j=1}^p w_j \left(v_j - \lambda_j^{\text{LOO}}\right)^2.
+$$
+This is solved by the weighted Pool Adjacent Violators Algorithm (weighted PAVA),
+which is identical to standard PAVA except that pooled blocks use weighted means:
+$$
+\bar{v}_{\mathcal{B}}
+= \frac{\sum_{j \in \mathcal{B}} w_j\, \lambda_j^{\text{LOO}}}
+       {\sum_{j \in \mathcal{B}} w_j}.
+$$
+Standard PAVA is the special case $w_j = 1$ for all $j$. The algorithm is $O(p)$.
+
+The weighted objective changes pooling behaviour in a predictable way. For a
+stable axis ($w_j \approx 1$), the algorithm is strongly motivated to stay close
+to the LOO target --- pooling only if the ordering is violated. For an unstable
+axis ($w_j \approx 0$), the axis exerts almost no pull on the solution and is
+absorbed into whatever block its neighbours form. This is the desired behaviour:
+a reliable target should be preserved; a noisy one should be washed out.
+
+### Trace preservation {#sec-trace}
+
+Standard PAVA-LOO preserves the trace because PAVA is mean-preserving within each
+block and the LOO eigenvalues sum to $\operatorname{tr}(S)$. Weighted PAVA does
+not preserve the trace in general, since weighted block means differ from simple
+means. Where trace preservation matters --- minimum-variance loss in particular ---
+a post-hoc rescaling $v \leftarrow v \cdot \operatorname{tr}(S) / \sum_j v_j$
+restores it at negligible cost.
+
+---
+
+## The two new estimators {#sec-estimators}
+
+### StabPAVA-LOO {#sec-stabpava}
+
+StabPAVA-LOO applies stability weights directly to the standard PAVA-LOO
+objective. No other change to the pipeline is made:
+$$
+w_j = \max(\epsilon,\, s_j), \qquad \epsilon = 0.05.
+$$
+The floor $\epsilon$ is the only tuning parameter. Results are insensitive to
+$\epsilon$ for values in $[0.01, 0.10]$.
+
+### StabGapPAVA-LOO {#sec-stabgappava}
+
+StabGapPAVA-LOO combines the stability weight with the gap-based pooling pressure
+from GapPAVA-LOO. The two signals are complementary: stability weights adjust
+trust in the LOO target per axis; gap weights suppress spurious breaks at spectral
+crowding points. The combined weight is:
+$$
+w_j = \frac{\max(\epsilon,\, s_j)}{1 + \mu\, \rho_{j-1}},
+\qquad
+\rho_{j-1} = \exp\!\left(-\frac{|\lambda_{j-1} - \lambda_j|}{\bar{g}}\right),
+$$
+where $\bar{g}$ is the median absolute eigengap and $\mu = 1$ is a fixed
+pooling-pressure scale. The denominator reduces $w_j$ where the gap between axes
+$j-1$ and $j$ is small, adding pooling pressure at spectral crowding points on top
+of the stability weight in the numerator.
+
+Setting $s_j = 1$ for all $j$ recovers a variant of GapPAVA-LOO. Setting
+$\rho_{j-1} = 0$ for all $j$ recovers StabPAVA-LOO. The combination uses both
+signals simultaneously.
+
+---
+
+## Implementation {#sec-implementation}
+
+```{python setup}
+#| label: setup
+
+from __future__ import annotations
+import sys
+from pathlib import Path
+import json
+import numpy as np
+import pandas as pd
+from numpy.linalg import eigh
+
+HERE = Path.cwd()
+# Locate the project root by walking up until we find python_nlw/populations.py.
+# This makes the document render correctly whether it lives in the project
+# root or in a subdirectory like "Extension - vector stability/" — Quarto sets
+# the working directory to the .qmd's own directory, so a fixed HERE.parent
+# offset breaks as soon as the file is moved.
+PROJECT_ROOT = None
+for _cand in [HERE, *HERE.parents]:
+    if (_cand / "python_nlw" / "populations.py").exists():
+        PROJECT_ROOT = _cand
+        break
+if PROJECT_ROOT is None:
+    raise RuntimeError(
+        f"Could not locate python_nlw/ above {HERE}. "
+        "Render this document from inside the QP Shrinkage project tree."
+    )
+PYNLW = PROJECT_ROOT / "python_nlw"
+DATA  = PROJECT_ROOT / "paper" / "data"   # canonical benchmark JSONs live here
+sys.path.insert(0, str(PYNLW))
+
+from populations  import POPULATIONS
+from benchmark_lw import frob_loss, sample_mvt
+
+# Production LOO + PAVA infrastructure. The stability-weighted estimators
+# are NOT a reimplementation of the existing pipeline — they reuse exactly
+# the production LOO eigenvalue construction, PAVA projection, and
+# reconstruction. _loo_eigvals_with_variance is called with
+# return_loo_basis=True to recover the n per-fold aligned eigenvector
+# matrices ("Object 3"); _pava_nonneg is called with a `weights` argument
+# for the heteroskedastic (weighted) isotonic fit. Both are backward-
+# compatible additions — with uniform weights and the basis discarded the
+# path reduces exactly to the production `pava_loo`.
+from estimators_v2 import (
+    _loo_eigvals_with_variance, _pava_nonneg, _reconstruct, pava_loo,
+)
+
+# The stability-weighted estimators themselves live in estimators_stab.py
+# — the single source of truth, shared verbatim with the production
+# benchmark (simulations.qmd). This document imports them rather than
+# redefining them; the §5 chunks below display that module's source for
+# reference, so nothing can drift between the tutorial and the benchmark.
+from estimators_stab import (
+    _conditional_stability, stab_pava_loo, stab_gap_pava_loo,
+)
+import inspect as _inspect
+
+# MV loss — JSON convention.
+# benchmark_lw.mv_loss normalises every trace by p (the textbook LW2020
+# eq 2.1 form). The benchmark JSONs in paper/data/, however, were written
+# by simulations.qmd's R `loss_mv`, which omits the 1/p normalisation, so
+# every MV value stored there is exactly p times smaller. Frobenius is
+# unaffected (both conventions divide by p). The reference rows in the
+# results table below are pulled straight from the JSON; to put the new
+# estimators on the SAME scale, their MV loss must use the JSON's
+# (un-normalised) convention. Importing benchmark_lw.mv_loss instead
+# makes the new rows ~p times too large and the MV PRIAL meaningless.
+def mv_loss(Sigma_hat, Sigma, Sigma_inv):
+    """MV loss in the un-normalised convention used by the benchmark JSONs."""
+    Sigma_hat = 0.5 * (Sigma_hat + Sigma_hat.T)
+    try:
+        S_inv = np.linalg.inv(Sigma_hat)
+    except np.linalg.LinAlgError:
+        S_inv = np.linalg.pinv(Sigma_hat)
+    den = np.trace(S_inv) ** 2
+    if den <= 0:
+        return float("nan")
+    num = np.trace(S_inv @ Sigma @ S_inv)
+    return float(num / den - 1.0 / np.trace(Sigma_inv))
+```
+
+The conditional stability score is the one genuinely new routine. Everything
+else --- the LOO eigenvalue construction, the (now weighted) PAVA projection,
+and the reconstruction --- is imported unchanged from `estimators_v2`. The
+score consumes the $n$ per-fold eigenvector matrices that
+`_loo_eigvals_with_variance(..., return_loo_basis=True)` returns. Those
+matrices are already column-aligned to the full-sample $V$ by the production
+loop's greedy $|\text{inner product}|$ matching, which fixes gross axis
+permutation; the conditioning step is a second, complementary correction
+that removes the within-near-degenerate-subspace rotation artefact surviving
+greedy matching when $\lambda_j \approx \lambda_{j+1}$. The source below is
+displayed directly from `estimators_stab.py` so it cannot drift from the
+version the benchmark runs.
+
+```{python helpers}
+#| label: helpers
+#| echo: false
+
+# Display the conditional stability score straight from the shared module.
+print(_inspect.getsource(_conditional_stability))
+```
+
+Both estimators share the production LOO + PAVA + reconstruction path. The
+single point of departure from `pava_loo` is the `weights` argument to
+`_pava_nonneg`: uniform weights recover `pava_loo` exactly (asserted in the
+verification cell below), while stability-derived weights make the isotonic
+fit heteroskedastic --- trusting reliable axes and washing out unstable ones.
+The two wrappers, shown straight from `estimators_stab.py`:
+
+```{python estimators}
+#| label: estimators
+#| echo: false
+
+# Display the two estimator wrappers straight from the shared module.
+print(_inspect.getsource(stab_pava_loo))
+print(_inspect.getsource(stab_gap_pava_loo))
+```
+
+```{python verify}
+#| label: verify
+
+# Consistency check: with uniform weights, StabPAVA-LOO must reduce to the
+# production pava_loo *exactly*. This is the guarantee that any difference
+# in the pilot table below is attributable to the stability weighting and
+# nothing else — no implementation drift in the LOO loop, the PAVA step,
+# or the reconstruction. If this assertion ever fails, the comparison in
+# the results section is no longer clean and must not be trusted.
+_rng_chk = np.random.default_rng(0)
+_X_chk   = sample_mvt(POPULATIONS["BS"](p=40, seed=0), 400, 5, _rng_chk)
+
+_loo_eigs, _var, _V, _pca, _basis = _loo_eigvals_with_variance(
+    _X_chk, return_loo_basis=True)
+_S_uniform = _reconstruct(_V, _pava_nonneg(_loo_eigs, weights=np.ones(40)))
+_S_pava    = pava_loo(_X_chk)
+_max_abs_diff = float(np.abs(_S_uniform - _S_pava).max())
+assert _max_abs_diff < 1e-12, (
+    f"uniform-weight StabPAVA != pava_loo (max abs diff {_max_abs_diff:.2e}); "
+    "implementation has drifted from production — pilot comparison invalid."
+)
+print(f"verification OK: uniform-weight StabPAVA-LOO == pava_loo "
+      f"(max abs diff {_max_abs_diff:.2e})")
+```
+
+---
+
+## Pilot benchmark {#sec-benchmark}
+
+### Setting {#sec-setting}
+
+The pilot cell is: Bai--Silverstein population ($p = 40$; eigenvalues $10 \times 8$,
+$3 \times 16$, $1 \times 16$) under multivariate-$t$ sampling with $\mathrm{df} = 5$
+at $c = 0.1$ ($n = 400$). Heavy-tailed sampling is the regime where the existing
+pipeline shows the largest gap over NLW (2020) in the production benchmark; it is
+therefore a meaningful first test for the new estimators.
+
+The new estimators run for 100 replicates using the identical seed formula as
+`simulations.qmd`. All existing estimator results are read directly from
+`data/benchmark_v2_t5.json` (1000 replicates). Losses are in the same units
+--- Frobenius$^2 / p$ --- and PRIAL is computed against the same Sample and FSOPT
+anchors, so comparisons across rows are valid.
+
+### Run
+
+```{python run}
+#| label: run
+
+POP_NAME = "BS"
+P, C, DF = 40, 0.1, 5
+N_REPS   = 100
+N        = int(round(P / C))
+
+Sigma     = POPULATIONS[POP_NAME](p=P, seed=0)
+Sigma_inv = np.linalg.inv(Sigma)
+
+NEW_EST = {
+    "StabPAVA-LOO":    stab_pava_loo,
+    "StabGapPAVA-LOO": stab_gap_pava_loo,
+}
+
+# Seed formula from simulations.qmd full-benchmark-run chunk:
+#   seed_base = round(c*1000) + (utf8ToInt(pop_name)[1] %% 1000) * 100000
+seed_base = int(round(C * 1000)) + (ord(POP_NAME[0]) % 1000) * 100_000
+
+fr_acc = {k: [] for k in NEW_EST}
+mv_acc = {k: [] for k in NEW_EST}
+
+for rep in range(1, N_REPS + 1):
+    rng = np.random.default_rng(seed_base + rep)
+    X   = sample_mvt(Sigma, N, DF, rng)
+    for name, fn in NEW_EST.items():
+        try:
+            S_hat = fn(X); S_hat = (S_hat + S_hat.T) / 2
+            fr_acc[name].append(frob_loss(S_hat, Sigma))
+            mv_acc[name].append(mv_loss(S_hat, Sigma, Sigma_inv))
+        except Exception as e:
+            fr_acc[name].append(np.nan)
+            mv_acc[name].append(np.nan)
+
+new_fr = {k: float(np.nanmean(fr_acc[k])) for k in NEW_EST}
+new_mv = {k: float(np.nanmean(mv_acc[k])) for k in NEW_EST}
+```
+
+### Results table {#sec-results}
+
+```{python results}
+#| label: results
+
+REF_JSON = DATA / "benchmark_v2_t5.json"
+with open(REF_JSON) as f:
+    ref = json.load(f)
+
+ref_fr = ref[POP_NAME]["mean_fr"][str(C)]
+ref_mv = ref[POP_NAME]["mean_mv"][str(C)]
+
+fr_s = ref_fr["Sample"]; fr_o = ref_fr["FSOPT"]
+mv_s = ref_mv["Sample"]; mv_o = ref_mv["FSOPT"]
+
+DISPLAY = [
+    "Sample", "Linear LW", "NLW (2020)",
+    "PAVA-LOO", "GapPAVA-LOO", "GapHybrid",
+    "StabPAVA-LOO", "StabGapPAVA-LOO",
+    "FSOPT",
+]
+
+rows = []
+for name in DISPLAY:
+    if name in ref_fr:
+        mfr, mmv, nrep = ref_fr[name], ref_mv[name], 1000
+    else:
+        mfr, mmv, nrep = new_fr[name], new_mv[name], N_REPS
+    pfr = round(100 * (fr_s - mfr) / (fr_s - fr_o), 2)
+    pmv = round(100 * (mv_s - mmv) / (mv_s - mv_o), 2)
+    rows.append({
+        "Estimator":   name,
+        "Abs Loss":    round(mfr, 4),
+        "Frob PRIAL%": pfr,
+        "MV Loss":     round(mmv, 6),
+        "MV PRIAL%":   pmv,
+        "Reps":        nrep,
+    })
+
+df = pd.DataFrame(rows).set_index("Estimator")
+print(df.to_string())
+
+# Save results for incorporation into main benchmark tables
+out = {
+    "pop": POP_NAME, "c": C, "df": DF, "p": P, "n": N, "n_reps": N_REPS,
+    "mean_fr":  new_fr,
+    "mean_mv":  new_mv,
+    "prial_fr": {k: 100*(fr_s-new_fr[k])/(fr_s-fr_o) for k in NEW_EST},
+    "prial_mv": {k: 100*(mv_s-new_mv[k])/(mv_s-mv_o) for k in NEW_EST},
+}
+out_path = DATA / "new_estimators_results.json"
+out_path.parent.mkdir(parents=True, exist_ok=True)
+with open(out_path, "w") as f:
+    json.dump(out, f, indent=2)
+```
+
+Existing estimator rows use 1000 replicates from the production benchmark. The
+two new estimators (marked 100 reps) are directly comparable because losses are
+in identical units and PRIAL uses the same Sample and FSOPT anchors. Results are
+saved to `data/new_estimators_results.json`.
+
+---
+
+## What to expect {#sec-expectations}
+
+At $c = 0.1$ the sample eigenvectors are well-estimated and stability scores
+are likely near-uniform across axes. The new estimators should therefore track
+closely with PAVA-LOO on this cell --- the stability weights are near-flat and
+provide little additional signal. The more discriminating tests are at higher $c$
+or on Factor populations, where spectral crowding causes genuine axis instability
+and the stability weights have real work to do. That broader benchmark is the
+natural next step once the pilot confirms correct integration with the pipeline.

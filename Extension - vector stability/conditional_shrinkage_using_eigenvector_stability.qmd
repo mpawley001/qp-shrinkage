@@ -1,0 +1,331 @@
+---
+title: "Conditional Stability of PCA Axes Under Leave-One-Out Perturbation"
+subtitle: "Conceptual Framework & Integration with Non-Parametric QP Shrinkage"
+author: "Matt D. M. Pawley, Cameron Walker, Michael O'Sullivan"
+date: last-modified
+format:
+  pdf:
+    toc: true
+    number-sections: true
+    geometry: margin=2.5cm
+---
+
+## About this document {.unnumbered}
+
+This is a companion to the QP shrinkage tutorial. That document introduced
+PAVA-LOO and its gap-weighted extensions as non-parametric methods for correcting
+eigenvalue magnitudes while keeping the sample eigenvectors fixed. It deferred one
+question: *how much should we trust the LOO eigenvalue estimate for a given axis?*
+
+The answer lives in the same leave-one-out loop already being run. The $n$
+per-fold eigenvector matrices $\{V_{-i}\}$ that the loop produces as a byproduct
+measure how reliably each axis points in the same direction under perturbation.
+This document formalises that measurement and shows how it enters the weighted PAVA
+step as a set of axis-specific trust weights.
+
+---
+
+## The three covariance objects {#sec-objects}
+
+The QP pipeline constructs three distinct objects from the same data. It is worth
+being precise about what each one is, because two of them come from the same
+computational loop yet answer different questions.
+
+**Object 1 — the sample covariance** $\hat{\Sigma}$ is computed on all $n$
+observations. Its eigendecomposition gives reference eigenvectors
+$V = [v_1, \dots, v_p]$ and eigenvalues
+$\Lambda = \operatorname{diag}(\lambda_1, \dots, \lambda_p)$. The eigenvalues
+are systematically biased — large ones inflated, small ones deflated — but the
+eigenvectors are relatively stable in orientation. The QP pipeline keeps $V$ fixed
+and corrects only $\Lambda$.
+
+**Object 2 — the LOO eigenvalue vector** $\lambda^{\text{LOO}}$ is
+constructed as follows. For each observation $i$, run PCA on the remaining $n-1$
+points to obtain a LOO basis $V_{-i}$, then project the held-out point onto those
+axes. Stack all $n$ such projections per axis and take the sample variance:
+$$
+\lambda_j^{\text{LOO}} = \operatorname{Var}_{i}\!\left[v_{j,-i}^\top x_i\right]
+= \frac{1}{n-1}\sum_{i=1}^n \left(v_{j,-i}^\top x_i - \bar{z}_j\right)^2,
+\quad \bar{z}_j = \frac{1}{n}\sum_{i=1}^n v_{j,-i}^\top x_i.
+$$
+This is approximately unbiased for the population variance along axis $j$, because
+$V_{-i}$ is estimated from data that does not include the projected point. It is
+noisy and often violates the monotonicity that real eigenvalues must satisfy. It is
+the *shrinkage target* in the PAVA step. The reconstituted estimate is
+$\hat{\Sigma}^{\text{LOO}} = V\,\operatorname{diag}(\lambda^{\text{LOO}})\,V^\top$.
+
+**Object 3 — the $n$ LOO eigenvector matrices** $\{V_{-i}\}$ are the per-fold
+eigenvector sets from the same loop. They do not enter the PAVA step directly.
+Instead, the variation in $\{V_{-i}\}$ across $i = 1, \dots, n$ measures
+*directional stability*: how consistently each sample axis $v_j$ is recovered when
+one observation is removed.
+
+::: {.callout-note}
+## Key distinction: Objects 2 and 3
+
+Both come from the same loop. Object 2 collapses the $n$ LOO projections into a
+single variance vector — the shrinkage *target*. Object 3 retains the $n$ LOO
+eigenvector sets to measure directional consistency across perturbations — the
+*trust weights*.
+:::
+
+---
+
+## Conditional axis stability {#sec-stability}
+
+### Why conditioning is necessary {#sec-cond-why}
+
+PCA axes are not independent objects. The $j$-th eigenvector is only identifiable
+within the orthogonal complement of the first $j-1$ axes. Without conditioning, the
+raw cosine similarity between $v_j$ and $v_{j,-i}$ produces a misleading stability
+estimate whenever $\lambda_j \approx \lambda_{j+1}$. Within a symmetric matrix the
+eigenvectors are always orthogonal, but when two eigenvalues are nearly equal, any
+orthonormal basis for $\operatorname{span}(v_j, v_{j+1})$ is equally valid. Small
+perturbations rotate the pair within that subspace, which a raw cosine comparison
+detects as instability — but the subspace itself is stable; only the labelling of
+axes within it has changed.
+
+Conditioning removes this artefact. The question becomes: *how stable is axis $j$
+after projecting out the directions already accounted for by $v_1, \dots, v_{j-1}$?*
+
+### The conditional stability score {#sec-sj}
+
+Let $P_j$ denote orthogonal projection into the complement of
+$\operatorname{span}(v_1, \dots, v_{j-1})$, using the full-sample eigenvectors.
+Define the conditional residuals:
+$$
+\tilde{v}_j = \frac{P_j v_j}{\|P_j v_j\|}, \qquad
+\tilde{v}_{j,-i} = \frac{P_j v_{j,-i}}{\|P_j v_{j,-i}\|}.
+$$
+The conditional stability score is:
+$$
+s_j = \frac{1}{n}\sum_{i=1}^n \left|\tilde{v}_j^\top \tilde{v}_{j,-i}\right|.
+$$
+The absolute value handles sign indeterminacy: eigenvectors are defined up to a
+sign flip, so $v_{j,-i}$ and $-v_{j,-i}$ represent the same direction. $s_j \in
+[0,1]$, with $s_j \approx 1$ indicating a stable axis and $s_j \approx 0$
+indicating one that rotates substantially when any single observation is removed.
+
+::: {.callout-note}
+## Definitions
+
+**Conditional stability** $s_j$: the mean absolute cosine similarity between the
+full-sample axis $j$ and the $n$ LOO versions of axis $j$, assessed in the
+orthogonal complement of $\operatorname{span}(v_1, \dots, v_{j-1})$.
+
+**Alignment variance** $\sigma^2_j = \operatorname{Var}_i\!\left[|\tilde{v}_j^\top
+\tilde{v}_{j,-i}|\right]$: diagnostic only. Flags axes whose instability is driven
+by a small number of high-leverage observations rather than uniform fold-to-fold
+rotation.
+:::
+
+### The conditioning-axis sensitivity flag {#sec-flag}
+
+The procedure above anchors each residual comparison to the full-sample leading
+eigenvectors $v_1, \dots, v_{j-1}$. If those axes are themselves unstable, the
+conditioning subspace is unreliable and $s_j$ for downstream axes is a noisy
+measurement of a poorly-defined quantity. We flag this cascading effect:
+$$
+\texttt{cond\_ok}_j =
+\begin{cases}
+\text{True}  & \text{if } s_k \geq 0.5 \text{ for all } k < j, \\
+\text{False} & \text{otherwise.}
+\end{cases}
+$$
+In practice this flag fires inside the Marčenko–Pastur bulk, where rapid decay of
+$s_j$ was expected anyway. It is a diagnostic reminder rather than a hard stop.
+
+---
+
+## Weighted shrinkage formulation {#sec-weighted}
+
+### From stability scores to weights {#sec-weights}
+
+The conditional stability score $s_j \in [0,1]$ maps to a shrinkage weight
+$w_j \in (0, 1]$. Three reasonable choices:
+
+| Mapping | Formula | Behaviour |
+|---------|---------|-----------|
+| Linear | $w_j = s_j$ | Natural default. Weight proportional to stability. |
+| Soft threshold | $w_j = \max\!\left(0,\; 1 - \tau(1-s_j)\right)$ | All high-stability axes get weight $\approx 1$; decay begins below $s_j = 1 - 1/\tau$. |
+| Logistic | $w_j = \frac{1}{1+\exp(-\kappa(s_j-\tau))}$ | Near-binary transition with steepness $\kappa$ at midpoint $\tau$. Useful when the stability sequence has a clean changepoint. |
+
+### The weighted PAVA objective {#sec-wpava}
+
+With the LOO targets $\lambda^{\text{LOO}}$ and weights $w_j$, the shrinkage step
+becomes a heteroskedastic denoising problem:
+$$
+\min_{v_1 \geq v_2 \geq \cdots \geq v_p \geq 0}
+\sum_{j=1}^p w_j \left(v_j - \lambda_j^{\text{LOO}}\right)^2.
+$$
+
+::: {.callout-note}
+## Weighted PAVA
+
+Weighted PAVA is identical to standard PAVA except that pooled blocks use weighted
+means rather than simple means:
+$$
+\bar{v}_{\mathcal{B}}
+= \frac{\sum_{j \in \mathcal{B}} w_j\, \lambda_j^{\text{LOO}}}
+       {\sum_{j \in \mathcal{B}} w_j}.
+$$
+Standard PAVA is the special case $w_j = 1$ for all $j$. The algorithm is $O(p)$.
+
+**Interpretation:** when $w_j \approx 1$ (stable axis), the LOO target has near-full
+influence on the solution — if it is out of order, PAVA is strongly motivated to
+correct it by pooling. When $w_j \approx 0$ (unstable axis), the LOO target is
+nearly ignored and the axis is pulled toward whatever the adjacent pooled blocks
+dictate. This is the right behaviour: a stable axis has a reliable target worth
+preserving; an unstable axis has a noisy target that should be pooled away.
+:::
+
+### Trace preservation {#sec-trace}
+
+Standard PAVA-LOO preserves the trace: $\sum_j v_j = \sum_j \lambda_j^{\text{LOO}}
+= \operatorname{tr}(S)$, because PAVA is mean-preserving within each pooled block
+and the LOO eigenvalues sum to the sample trace. Weighted PAVA does not share this
+property, since weighted block means differ from unweighted means. When trace
+preservation matters — it is most consequential for minimum-variance loss — a
+post-hoc rescaling $v \leftarrow v \cdot \operatorname{tr}(S) / \sum_j v_j$
+restores it at no additional cost.
+
+---
+
+## Connection to perturbation theory and the MP bulk {#sec-perturbation}
+
+Classical eigenvector perturbation theory (Davis–Kahan / Wedin bounds) gives:
+$$
+\operatorname{stability}(v_j)
+\propto \frac{\lambda_j - \lambda_{j+1}}{\lambda_j + \lambda_{j+1}}.
+$$
+When neighbouring eigenvalues are close, even small perturbations rotate the
+corresponding eigenvectors substantially. The Marčenko–Pastur (MP) bulk is
+precisely the region where gaps vanish and eigenvectors rotate arbitrarily.
+
+Object 3 measures this instability empirically rather than inferring it from gaps.
+This directly upgrades the QP tutorial's `GapPAVA` heuristic — which uses PCA
+eigengaps as a proxy for stability — into a data-driven weight. The two signals
+are correlated, as perturbation theory predicts, but $s_j$ picks up deviations
+from that prediction: axes whose gaps appear healthy but whose LOO eigenvectors
+are nonetheless rotating substantially due to local data geometry. Where the MP
+bulk begins, $s_j$ will empirically decay and $w_j$ will automatically pool those
+LOO targets aggressively.
+
+---
+
+## Eigenvector versus subspace stability {#sec-subspace}
+
+When $\lambda_j \approx \lambda_{j+1}$, individual eigenvectors are non-identifiable:
+small perturbations rotate any orthonormal basis for $\operatorname{span}(v_j, v_{j+1})$
+within that subspace. Conditional stability $s_j$ will then be low — not because the
+subspace itself is unstable, but because the labelling of axes within it changes
+across folds. The right object in this case is subspace stability:
+$$
+\mathcal{S}_j = \operatorname{span}(v_j, \dots, v_{j+k}), \qquad
+\delta_j = \frac{1}{n}\sum_{i=1}^n \sin^2\angle\!\left(\mathcal{S}_j,\, \mathcal{S}_{j,-i}\right),
+$$
+where $\sin^2\angle$ is the largest squared principal angle between the two
+subspaces, computed from the singular values of $V_j^\top V_{j,-i}$.
+
+This connects directly to PAVA's block-pooling behaviour. The QP tutorial found
+empirically that PAVA works best when clear eigenvalue plateaus exist, because
+plateau axes share a value and PAVA collapses them into a flat block. Subspace
+stability provides the rigorous geometric justification: if $\delta_j$ is small
+(the subspace is stable) while $s_j$ is low (individual axes within it are not),
+the correct response is to pool those axes together and assign them a common
+eigenvalue — not to shrink them individually against their own noisy LOO targets.
+
+---
+
+## Integration with the QP pipeline {#sec-integration}
+
+### Where this fits {#sec-placement}
+
+The weighted PAVA replaces the standard PAVA call at the end of the QP shrinkage
+pipeline. Everything upstream is unchanged. The pipeline is:
+
+| Step | Object used | Reference |
+|------|-------------|-----------|
+| Full-sample PCA | Object 1 | QP tutorial §5.1 |
+| LOO eigenvalues $\lambda^{\text{LOO}}$ | Object 2 | QP tutorial §5.1 |
+| Conditional stability $s_j$ | Object 3 | @sec-stability |
+| Weighted PAVA | $\lambda^{\text{LOO}}$, $w_j = f(s_j)$ | @sec-weighted |
+| Reconstitute | $\hat{\Sigma} = V\operatorname{diag}(v)V^\top$ | QP tutorial §5.3 |
+
+The relationship to existing gap-weighted variants:
+
+| Method | Weight signal | Source |
+|--------|--------------|--------|
+| PAVA-LOO | None (uniform) | Object 2 |
+| GapPAVA-LOO | PCA eigengap $g_j$ (proxy) | Object 1 |
+| Weighted PAVA-LOO | Empirical stability $s_j$ (direct) | Object 3 |
+
+Stability weights and the gap-based total-variation penalty are complementary. A
+natural combination uses $w_j$ in the squared-error term and the GapPAVA penalty
+in the total-variation regulariser:
+$$
+\min_{v_1 \geq \cdots \geq v_p \geq 0}
+\sum_j w_j\!\left(v_j - \lambda_j^{\text{LOO}}\right)^2
++ \mu \sum_j \rho_j \left(v_j - v_{j+1}\right),
+$$
+where $\rho_j = \exp(-g_j/s_g)$ is the GapPAVA penalty weight.
+
+### What this does and does not fix {#sec-limits}
+
+Stability-weighted PAVA corrects eigenvalue magnitudes more aggressively for
+unstable axes. It does not modify the eigenvectors. The fixed-eigenvector assumption
+of the QP pipeline is unchanged: if $V$ is poorly estimated, the reconstituted
+$\hat{\Sigma} = V\operatorname{diag}(v)V^\top$ inherits that error regardless of how
+well the eigenvalues are shrunk.
+
+For populations where eigenvector error is the dominant source of loss — which
+occurs at large $c$ when signal eigenvalues barely clear the MP upper edge — the
+correct extension would apply a rotational correction to $v_j$ when $s_j$ is
+sufficiently low. What such a correction should rotate toward is an open question
+left as future work.
+
+### Implementation considerations {#sec-challenges}
+
+The main cost is the LOO eigendecomposition loop: $O(np^3)$ naively. For the
+problem sizes in the QP benchmark ($p = 40$, $n$ up to $800$) this is tractable.
+At $p = 200$ and $n = 1000$ it becomes the dominant cost. A rank-one update
+formula for the change in the covariance matrix when one observation is removed
+reduces the per-fold eigendecomposition to $O(p^2)$, bringing the total loop cost
+to $O(np^2)$. The QP tutorial already computes Object 2 efficiently without full
+re-decomposition; extending this to Object 3 directions is the natural engineering
+step for a production implementation.
+
+The conditional stability estimates $s_j$ are finite-sample statistics. At small
+$n$ they carry their own noise, and the weights $w_j$ may benefit from smoothing
+along the rank axis or empirical Bayes shrinkage of the $s_j$ sequence before use.
+
+---
+
+## Summary {#sec-summary}
+
+The conditional stability framework adds a data-driven layer to the QP shrinkage
+pipeline using information that the LOO loop already produces but previously
+discarded.
+
+Three quantities come from Object 3:
+
+1. **Conditional stability $s_j$**: the primary signal. Measures how reliably axis
+   $j$ points in the same direction across LOO perturbations, after conditioning on
+   the preceding axes to avoid false instability in degenerate subspaces. Maps
+   directly to a weight $w_j$ in the weighted PAVA objective.
+
+2. **Alignment variance $\sigma^2_j$**: diagnostic. Flags axes whose instability is
+   concentrated in a few high-leverage observations rather than distributed uniformly
+   across folds. Most informative under contamination or heavy tails.
+
+3. **Conditioning-axis sensitivity flag** $\texttt{cond\_ok}_j$: diagnostic. Flags
+   axes for which the conditioning prefix is itself unstable, signalling that the
+   reported $s_j$ should be interpreted with caution.
+
+The key open empirical question is the PRIAL gain from weighted versus unweighted
+PAVA across the QP tutorial's full (population, $c$) grid. On clean Bai–Silverstein
+populations with well-separated plateaus the stability scores are uniformly near 1,
+the weights are near-flat, and the two methods produce nearly identical results. The
+method earns its keep on Factor + noise populations at moderate-to-high $c$, where
+stability varies substantially across the spectrum and the weights do real
+discriminative work.

@@ -1,0 +1,69 @@
+---
+title: "Regularizing distance matrix data"
+author: "Mat Pawley"
+date: "November 17, 2017"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## 
+
+During our discussion yesterday, I thought that there might be a simple method of estimating the eigenvalues from a distance matrix given that we're not concerned about th eoff-diagonal elements of a covariance matrix.
+
+The basic idea of yesterday's discussion was:
+
+  * From the distance matrix,  do a PCO, 
+  * create a covariance matrix from the projection of points in teh PCO space.
+    + The resultant axes are orthogonal (and therefore the non-zero elements are only on the diagonal)
+    + However, the eigenvalues (which cause the primary problem with the control chart) can still be regularized. 
+
+I'll work with PCA space - since the extention to PCO just requires another step.
+
+Test: Simulate high dimensional MVN independent data (p=30, var = 2, off-diagonals= 0 )
+Creqate a large population, and check that that the eigen-values are sensible [using empirical=T, means that the data will have equal eigenvalues].
+```{r simulate data}
+require(MASS)
+sim.size=10000
+full.sim=mvrnorm(n=sim.size, mu = rep(0,30), Sigma = diag(30)*2, empirical=T)
+princomp(full.sim,cor=T)
+```
+
+As we know, a small sample (relative to p, will result in bias in the eigenvalues).
+
+```{r sample data}
+require(MASS)
+samp.size=50
+#sample from the population generated in the previous chunk of code
+sample.dat=full.sim[sample(1:sim.size,samp.size),]
+
+#Do the PCA and check the eigenvalues
+PCA.samp=princomp(sample.dat)
+```
+Bias is in eigenvalues is clearly evident with the small sample [(]Std Dev  should all be sqrt(2) ].
+
+We want to find correct estimates of the eigenvalues, just using the small sample.
+Solution: 
+f
+* Leave-One-Out data point out of the sample,
+* project it into the PCA 
+* look at the variance of projected points
+
+```{r Leave One out Data}
+LOO.projection=matrix(0,50,30)
+
+for (i in 1:samp.size){
+  LOO.dat=sample.dat[-i,] #Leave-One-Out data
+  LOO.PCA=princomp(LOO.dat,cor=T)
+
+  R=cor(LOO.dat)
+  E=eigen(R)
+  E
+  P=E$vectors
+  #Project ith point into the PCA space
+  LOO.projection[i,]=predict(LOO.PCA,newdata=t(sample.dat[i,]) )
+}
+predict(LOO.PCA,newdata=t(sample.dat[2,]) )
+

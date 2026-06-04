@@ -1,0 +1,276 @@
+---
+title: "Regularizing distance matrix data"
+author: "Mat Pawley"
+date: "November 17, 2017"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## 
+The basic idea of last week's discussion was:
+
+  * From the distance matrix, create a PCO.
+  * Create a covariance matrix from the projection of points in the PCO space.
+    + The resultant covaraince matrix has eigen-values elements in the diagonal, but is zero in the off-diaognal because the PCO creates an orthogonal basis.
+    + The diagonal elements (eigenvalues), cause the primary problem with the control chart, and can still be regularized. 
+
+
+Given that we're not concerned about the off-diagonal elements of the resultant covariance matrix, I believe there might be relatively simple methods of estimating the eigenvalues that correct for the "early PC over-estimate -> late PC underestimate" pattern that we see.
+
+
+*This code will work with PCA space - but the extention to PCO should be simple*
+
+###Simulation 1:
+Simulate high dimensional MVN independent data (i.e. p=30, var = 2, off-diagonals= 0). 
+
+
+```{r simulate data}
+require(MASS)
+sim.size=200
+n.dimensions=30
+# full.sim=mvrnorm(n=sim.size, mu = rep(0,n.dimensions), Sigma = diag(n.dimensions)*2)
+# princomp(full.sim)
+
+full.sim=mvrnorm(n=sim.size, mu = rep(0,n.dimensions), Sigma = diag(n.dimensions)*2, empirical=T)
+princomp(full.sim)
+
+```
+
+As we know, a small sample (relative to p, will result in 'monotonic bias' in the eigenvalues).
+The simulation below simulates n=50 from the MVN data (created above), and examines their eigenvalues.
+
+```{r sample data}
+require(MASS)
+samp.size=50
+p=30 #number of variables
+#sample from the population generated in the previous chunk of code
+sample.dat=full.sim[sample(1:sim.size,samp.size),]
+
+#Do the PCA and check the eigenvalues of the population
+PCA.samp=princomp(sample.dat)
+plot(PCA.samp$sdev^2, type="b", xlab = "PCA eigenvalues")
+```
+
+Clearly, we want a method of obtaining unbiased estimates of the eigenvalues.
+
+### Proposed Solution: 
+
+* Leave-One-Out data point (i) from sample data,
+* Create PCA using the n-1 data.
+* Project the ith datapoint into the PCA
+* Use the variance of the projected points along the PCA axes as the eigenvalues
+
+These project points are independent of the chosen axes, so their variances should not reflect the 'monotonic bias' introduced by the PCA.
+
+####Simulation 
+Check proposed solution using a single sample. We expect to see the variances randomly scattered around the true population eigen-value.
+
+```{r Single sample attempt - Leave One Out Data}
+#Repeat 4 times to get a feel for it:
+
+par(mfrow=c(2,2))
+for (pic in 1:4){
+  
+### PCA Result  
+  sample.dat=full.sim[sample(1:sim.size,samp.size),]
+  PCA.samp=princomp(sample.dat)
+  temp=matrix(0,samp.size,p)
+  for (i in 1:samp.size){#samp.size){
+    LOO.dat=sample.dat[-i,] #Leave-One-Out data from sample
+    LOO.PCA=princomp(LOO.dat)
+    #Project ith point into the PCA space
+    temp[i,]=predict(LOO.PCA,newdata=t(sample.dat[i,]))
+  }
+  temp2=1:p
+  for (i in 1:p) temp2[i]=var(temp[,i])
+###
+
+#Try bootstrapping the sample data - see how the averaged variance of the projections looks
+  boot.size=100 #number of boot strap samples
+  temp.boot=matrix(0,boot.size,p)
+  temp2.boot=matrix(0,samp.size,p) #Initialize
+  temp3.boot=1:p
+  for (i in 1:samp.size){#samp.size){
+    LOO.dat=sample.dat[-i,] #Leave-One-Out data from sample
+    for (boot in 1:boot.size){
+      boot.sample=LOO.dat[sample(1:(samp.size-1), replace = TRUE),]
+      LOOBoot.PCA=princomp(boot.sample)
+      temp.boot[boot,]=predict(LOOBoot.PCA,newdata=t(sample.dat[i,]))
+    }
+    temp2.boot[i,]=colMeans(temp.boot)
+  }
+  for (j in 1:p) temp3.boot[j]=var(temp2.boot[,j])
+  
+
+
+#Should see no particular bias in the variances of the LOO.dat when project along each axis
+#Plot should be centred around the true variance (2)
+plot(PCA.samp$sdev^2, type="b", xlab = "PCA axis [PCA = circles]", ylab= "Eigenvalues")
+points(temp2,type="b",col="red",pch=20)
+
+points((temp3.boot),col="green",type="b")
+abline(h=2,col="darkgrey")
+}
+
+
+
+```
+Single sample shows promise, replicate this 500 times and measure the average variance for each of the 30 PCs.
+
+
+Some ideas from Cam & Mike
+The wobble of an axis is a fair indicatino of its utility.
+If an axis wobbles a lot maybe it should ve considered no structure.
+Can meaure by looking at the dispersion of the normed eigenvectors.
+If they cover a lot of space .. then the axis changes a lot.
+Can use absolute values to avoid the whole bimodality problem.
+
+Also can look at the variation of the eigenvalues from the LOO PCA as a feel for the utility of the axis's measure of structure, 
+
+```{r}
+sim.size2=500
+temp=matrix(0,samp.size,30) #Holds the 50 LOO estimates
+temp2=matrix(0,sim.size2,30)
+
+for (sim in 1:sim.size2){ #Simulation loop
+  sample.dat=full.sim[sample(1:sim.size,samp.size),] #Take a random sample, n=50
+  
+  #LOO procedure
+  for (i in 1:samp.size){ 
+    LOO.dat=sample.dat[-i,]
+    LOO.PCA=princomp(LOO.dat)
+    #Project ith point into the PCA space
+    temp[i,]=predict(LOO.PCA,newdata=t(sample.dat[i,]))
+  }
+  for (i in 1:30) temp2[sim,i]=var(temp[,i])
+}
+
+temp2=as.data.frame((temp2))
+names(temp2)=paste0("PC",1:30)
+require(reshape2)
+var.df=melt(temp2)
+
+require(ggplot2)
+p<- ggplot(var.df, aes(x=variable, y=value)) + stat_summary(fun.y = 'mean', geom = 'point')+
+          stat_summary(data = var.df, fun.y = mean,
+                       fun.ymin = function(y) mean(y) - sd(y), 
+                       fun.ymax = function(y) mean(y) + sd(y), 
+               geom ="pointrange",show.legend = FALSE)
+p
+```
+The method appears to work (asymptotically) when there is no structure. 
+How about if there is some structure in the population?
+
+Simulate a block diagonal structure in the data. Plot below shows the 'true' structure.
+```{r}
+
+sim.size=2000
+n.dimensions=30
+Sigma.matrix=diag(n.dimensions)*2
+
+for (matrix.pos1 in 2:5){
+  for (matrix.pos2 in 2:5)  Sigma.matrix[matrix.pos1,matrix.pos2]=3
+}
+
+for (matrix.pos1 in 12:15){
+  for (matrix.pos2 in 12:15)  Sigma.matrix[matrix.pos1,matrix.pos2]=1
+}
+
+Sigma.matrix
+require(MASS)
+full.sim2=mvrnorm(n=sim.size, mu = rep(0,n.dimensions), Sigma = Sigma.matrix, empirical=T)
+plot(princomp(full.sim2)$sdev^2,type="b")
+
+```
+Repeat the simulation - but with the structured data
+```{r}
+sim.size2=1000
+samp.size=50
+temp=matrix(0,samp.size,30) #Holds the 50 LOO estimates
+temp2=matrix(0,sim.size2,30)
+
+for (sim in 1:sim.size2){ #Simulation loop
+  sample.dat=full.sim2[sample(1:sim.size,samp.size),] #Take a random sample, n=50
+  
+  #LOO procedure
+  for (i in 1:samp.size){ 
+    LOO.dat=sample.dat[-i,]
+    LOO.PCA=princomp(LOO.dat)
+    #Project ith point into the PCA space
+    temp[i,]=predict(LOO.PCA,newdata=t(sample.dat[i,]))
+  }
+  for (i in 1:30) temp2[sim,i]=var(temp[,i])
+}
+
+temp2=as.data.frame((temp2))
+names(temp2)=paste0("PC",1:30)
+require(reshape2)
+var.df=melt(temp2)
+
+require(ggplot2)
+p<- ggplot(var.df, aes(x=variable, y=value)) + stat_summary(fun.y = 'mean', geom = 'point')+
+          stat_summary(data = var.df, fun.y = mean,
+                       fun.ymin = function(y) mean(y) - sd(y), 
+                       fun.ymax = function(y) mean(y) + sd(y), 
+               geom ="pointrange",show.legend = FALSE)
+p
+
+```
+
+So we know we get an unbiased estimate- let's shrink it - try L1 and L2 norms.
+Calculate the distance between 
+
+```{r}
+
+  
+sample.dat=full.sim2[sample(1:sim.size,samp.size),] #Take a random sample, n=50
+
+
+temp=matrix(0,samp.size,30)
+for (i in 1:samp.size){#samp.size){
+  LOO.dat=sample.dat[-i,] #Leave-One-Out data from sample
+  LOO.PCA=princomp(LOO.dat)
+
+    #Project ith point into the PCA space
+  temp[i,]=predict(LOO.PCA,newdata=t(sample.dat[i,]))
+}
+temp2=1:30
+for (j in 1:30) temp2[j]=var(temp[,j])
+
+#Try bootstrapping the sample data - see how the averaged variance of the projections looks ..
+
+boot.size=100 #number of boot strap samples
+temp.boot=matrix(0,samp.size,30) #Initialize
+temp2.boot=1:30
+temp3.boot=matrix(0,boot.size,30)
+for (boot in 1:boot.size){
+  boot.sample=sample.dat[sample(1:samp.size, replace = TRUE),]
+  for (i in 1:samp.size){#samp.size){
+    LOOBoot.dat=boot.sample[-i,] #Leave-One-Out data from sample
+    LOOBoot.PCA=princomp(LOOBoot.dat)
+    temp.boot[i,]=predict(LOOBoot.PCA,newdata=t(boot.sample[i,]))
+  }
+  for (j in 1:30) temp2.boot[j]=var(temp.boot[,j])
+  temp3.boot[boot,]=temp2.boot
+}
+
+PCA.samp2=princomp(sample.dat)
+
+#Should see no particular bias in the variances of the LOO.dat when project along each axis
+#Plot should be centred around the true variance (2)
+plot(PCA.samp2$sdev^2, type="b", xlab = "Eigenvalues [PCA = circles]",ylim=c(0,14))
+
+points(princomp(full.sim2)$sdev^2,type="l",col="darkgrey")
+
+points(temp2,type="b",col="red",pch=20)
+
+points(colMeans((temp3.boot)),col="blue",type="b")
+
+points(PCA.samp2$sdev^2, type="b", xlab = "PCA eigenvalues")
+
+
+
+```

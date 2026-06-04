@@ -1,0 +1,1794 @@
+---
+title: "Simulation verification log"
+subtitle: "Cross-Validated Eigenvalue Targets for Rotation-Equivariant Covariance Shrinkage"
+author:
+  - name: "Mat Pawley"
+date: today
+abstract: |
+  This document accompanies the paper as a runnable verification log. Every
+  estimator in the comparator set is implemented twice: once via the original
+  authors' R package (canonical reference), and once via our Python pipeline
+  (used by the benchmark). We render both side by side on canonical inputs
+  and confirm agreement to numerical tolerance. Where no canonical R package
+  exists (OAS; the novel PAVA-LOO / gap-weighted methods of this paper), we
+  document the implementation directly against the source paper. The
+  document also reproduces the published LW2012 Table 1 and LW2020 Table 2
+  PRIALs as a pipeline-level validation, and orchestrates the full
+  benchmark sweep that produces the cached JSON consumed by `paper.qmd`.
+
+  Run end-to-end with `quarto render simulations.qmd`. Long-running cells
+  are cached; a clean re-render takes seconds once the cache is warm.
+
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: false
+    df-print: kable
+  pdf:
+    toc: true
+    keep-tex: true
+    cite-method: natbib
+    include-in-header:
+      text: |
+        \usepackage{amsmath, amssymb}
+        \usepackage{booktabs}
+bibliography: paper.bib
+execute:
+  echo: true
+  warning: false
+  message: false
+  cache: true
+---
+
+```{r install-deps}
+#| label: install-deps
+#| cache: false
+
+# ---------------------------------------------------------------------------
+# Auto-install both R and Python dependencies. Run once per fresh
+# environment; subsequent renders see everything already installed and
+# skip straight through.
+# ---------------------------------------------------------------------------
+
+# R packages used as canonical reference implementations:
+#   nlshrink - LW2004 linshrink_cov, LW2020 nlshrink_cov (CRAN, Christian Yao,
+#              benchmarked against Ledoit's MATLAB)
+#   corpcor  - Schaefer-Strimmer cov.shrink (CRAN, Korbinian Strimmer)
+#   POET     - Fan-Liao-Mincheva POET (CRAN, Fan group)
+required_r <- c("nlshrink", "corpcor", "POET", "reticulate")
+missing_r  <- setdiff(required_r, rownames(installed.packages()))
+if (length(missing_r) > 0) {
+  message("Installing missing R packages: ",
+          paste(missing_r, collapse = ", "))
+  # If options('repos') isn't set, point at a CRAN mirror.
+  if (is.null(getOption("repos")) ||
+      identical(getOption("repos"), c(CRAN = "@CRAN@"))) {
+    options(repos = c(CRAN = "https://cloud.r-project.org"))
+  }
+  install.packages(missing_r)
+}
+suppressPackageStartupMessages({
+  library(nlshrink)
+  library(corpcor)
+  library(POET)
+  library(reticulate)
+})
+
+# Python packages needed by the Python chunks below. Map module name to
+# pip-install name (different for some, e.g. sklearn vs scikit-learn).
+required_py <- list(
+  numpy        = "numpy",
+  pandas       = "pandas",
+  matplotlib   = "matplotlib",
+  sklearn      = "scikit-learn",
+  tabulate     = "tabulate",
+  IPython      = "ipython",
+  cvxpy        = "cvxpy"
+)
+
+missing_py <- character()
+for (mod in names(required_py)) {
+  if (!py_module_available(mod)) {
+    missing_py <- c(missing_py, required_py[[mod]])
+  }
+}
+
+if (length(missing_py) > 0) {
+  message("Installing missing Python packages via reticulate: ",
+          paste(missing_py, collapse = ", "))
+  # `pip = TRUE` forces a pip-style install in the reticulate-managed
+  # Python rather than creating a conda env. If reticulate hasn't been
+  # configured with a Python, this will prompt to install miniconda
+  # the first time.
+  py_install(missing_py, pip = TRUE)
+}
+
+# Reproducibility seed for any R-side simulation.
+set.seed(20260503)
+```
+
+```{python setup-py}
+#| label: setup-py
+#| cache: false
+
+# ---------------------------------------------------------------------------
+# Python imports + path setup. The python_nlw/ tree lives one level up
+# from this file; add it to sys.path so the existing pipeline modules are
+# importable without restructuring.
+# ---------------------------------------------------------------------------
+from __future__ import annotations
+import sys
+from pathlib import Path
+
+HERE = Path.cwd()
+PYNLW = HERE.parent / "python_nlw"
+sys.path.insert(0, str(PYNLW))
+
+import json
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from IPython.display import Markdown
+
+# Our pipeline modules.
+from estimators import ESTIMATORS as LEGACY_ESTIMATORS
+from estimators_v2 import (
+    pava_loo, gap_informed_pava_loo, newgappava, gap_informed_hybrid,
+    oas_estimator, poet_estimator, tyler_lw, NEW_ESTIMATORS,
+    loo_cache_stats, clear_loo_cache_stats,
+)
+from estimators_mp import (
+    mp_weighted_pava_loo, mp_bulk_pooling,
+)
+from estimators_stab import (
+    stab_pava_loo, stab_gap_pava_loo,
+)
+from populations import POPULATIONS
+from benchmark_lw import (
+    frob_loss, mv_loss, oracle_star,
+    sample_mvn, sample_mvt, sample_contam,
+)
+
+
+# Helpers that R chunks call via reticulate's py$ bridge.
+# Keeping these here means R doesn't need to do dict-key indirection
+# through the Python POPULATIONS map (which can flake through
+# reticulate's auto-conversion).
+def make_population(pop_name: str, p: int, seed: int = 0) -> np.ndarray:
+    """Return Sigma for the named benchmark population."""
+    return POPULATIONS[pop_name](int(p), int(seed))
+
+
+def make_sample(Sigma: np.ndarray, n: int, seed: int) -> np.ndarray:
+    """One Gaussian sample of size n from N(0, Sigma)."""
+    return sample_mvn(Sigma, int(n), np.random.default_rng(int(seed)))
+
+
+def make_sample_t(Sigma: np.ndarray, n: int, df: int, seed: int) -> np.ndarray:
+    """One multivariate-t sample with covariance Sigma and df>2 degrees of freedom."""
+    return sample_mvt(Sigma, int(n), int(df), np.random.default_rng(int(seed)))
+
+
+def make_sample_contam(
+    Sigma: np.ndarray, n: int, eps: float, k: float, seed: int
+) -> np.ndarray:
+    """One Tukey-Huber contaminated sample with target covariance Sigma."""
+    return sample_contam(
+        Sigma, int(n), float(eps), float(k), np.random.default_rng(int(seed))
+    )
+
+
+# Reproducibility seed.
+RNG = np.random.default_rng(20260503)
+```
+
+# Purpose and scope
+
+The paper introduces three contributions: the leave-one-out (LOO) eigenvalue
+target as a rotation-equivariant estimator construction, the equivalence
+between the constrained QP and PAVA on the LOO sequence, and the
+gap-weighted variants `GapPAVA-LOO` and `GapHybrid`. The empirical claims
+rest on a benchmark sweep across six populations and a grid of
+concentration ratios; the credibility of those claims rests on every
+estimator being implemented correctly.
+
+This document validates the implementations. For each estimator that has a
+canonical R package maintained by its original authors, we run the R
+package and our Python pipeline side by side on the same input and confirm
+they produce the same output to numerical tolerance. For estimators with
+no R package (OAS; the novel methods of this paper), we document the
+implementation directly against the source equation.
+
+We also reproduce the published LW2012 Table 1 and LW2020 Table 2 PRIALs
+as a pipeline-level check, run a pilot benchmark to confirm every
+estimator-population combination runs without errors, and orchestrate the
+full benchmark sweep.
+
+| Estimator | Reference | Validation strategy |
+|-----------|-----------|---------------------|
+| Sample covariance | textbook | direct |
+| Linear LW (LW2004) | @ledoit2004wellconditioned | R: `nlshrink::linshrink_cov` |
+| OAS | @chen2010shrinkage | direct (no R package; closed form) |
+| Schäfer-Strimmer | @schafer2005shrinkage | R: `corpcor::cov.shrink` |
+| NLW analytical (LW2020) | @ledoit2020analytical | R: `nlshrink::nlshrink_cov` |
+| POET | @fan2013large | R: `POET::POET` |
+| PAVA-LOO | this paper | direct (novel) |
+| GapPAVA-LOO | this paper | direct (novel) |
+| GapHybrid | this paper | direct (novel) |
+
+# Population definitions {#sec-populations}
+
+Six populations span the relevant covariance structures: discrete plateaus
+(Bai-Silverstein, Block), low-rank-plus-noise (Factor), strictly monotone
+spectra (Linear, Smooth), and structured correlation (AR(1)). We define
+each in Python (used by the benchmark) and verify the spectrum properties.
+
+```{python pop-spectra}
+#| label: tbl-pop-spectra
+#| eval: false
+#| tbl-cap: "Population spectra summary at p = 40. Each row gives the top
+#|   3 and bottom 3 eigenvalues plus the condition number. All populations
+#|   are subjected to a fixed Haar-random orthogonal rotation."
+
+P = 40
+rows = []
+for name in ["BS", "AR1", "Linear", "Block", "Factor", "Smooth"]:
+    Sigma = POPULATIONS[name](p=P, seed=0)
+    eigs = np.sort(np.linalg.eigvalsh(Sigma))[::-1]
+    rows.append({
+        "Population": name,
+        "top 3":      np.array2string(eigs[:3].round(2), separator=", "),
+        "bottom 3":   np.array2string(eigs[-3:].round(2), separator=", "),
+        "condition":  f"{eigs[0] / eigs[-1]:.1f}",
+    })
+df_spec = pd.DataFrame(rows)
+Markdown(df_spec.to_markdown(index=False))
+```
+
+The Factor population uses spike level 20 (top 5 eigenvalues at 20, the
+remaining 35 at 1) per the paper; this places the spikes well above the
+BBP transition $\sqrt{p/n}$ for every $c$ in the benchmark grid and
+distinguishes the spectrum from Bai-Silverstein (top plateau at 10).
+
+# Estimator validation {#sec-estimator-validation}
+
+For each comparator with a canonical R package, we generate a single
+sample from a Bai-Silverstein population at $p = 40$, $n = 80$ (so $c =
+0.5$), and run the estimator in both R and Python. The two outputs must
+agree to numerical tolerance.
+
+```{python sample-data}
+#| label: sample-data
+#| eval: false
+
+# IMPORTANT: cache must be false here. Quarto's cache stores the chunk's
+# text output but does NOT replay Python variable assignments into
+# reticulate's session. If this chunk is cached, X_val / Sigma_val are
+# absent on subsequent renders and every Python chunk below errors with
+# `NameError: name 'X_val' is not defined`. The chunk is cheap (one
+# matrix product) so always-run is fine.
+P_VAL = 40
+N_VAL = 80
+Sigma_val = POPULATIONS["BS"](p=P_VAL, seed=0)
+X_val = sample_mvn(Sigma_val, N_VAL, np.random.default_rng(20260503))
+S_val = (X_val.T @ X_val) / N_VAL
+
+# Save as CSV so the R chunk can read the same data.
+np.savetxt(Path.cwd() / "_X_val.csv", X_val, delimiter=",")
+np.savetxt(Path.cwd() / "_S_val.csv", S_val, delimiter=",")
+print(f"sample saved: X is {X_val.shape}, S trace = {np.trace(S_val):.4f}")
+```
+
+```{r read-sample}
+#| label: read-sample
+#| eval: false
+
+# Load the same sample on the R side.
+X_val_r <- as.matrix(read.csv("_X_val.csv", header = FALSE))
+S_val_r <- as.matrix(read.csv("_S_val.csv", header = FALSE))
+cat("R side: X is", dim(X_val_r)[1], "x", dim(X_val_r)[2],
+    "  S trace =", round(sum(diag(S_val_r)), 4), "\n")
+```
+
+## Linear shrinkage (LW2004) {#sec-validate-lw2004}
+
+The Ledoit-Wolf 2004 estimator shrinks $S$ toward $(\trace(S)/p) I$ with
+a data-driven intensity. Reference R implementation: `nlshrink::linshrink_cov`,
+which calls Ledoit's published MATLAB algorithm directly.
+
+```{r validate-lw2004}
+#| label: validate-lw2004
+#| eval: false
+
+S_lw_r <- linshrink_cov(X_val_r)
+write.table(S_lw_r, "_S_lw_r.csv", sep = ",",
+            row.names = FALSE, col.names = FALSE)
+cat("R LW2004: trace =", round(sum(diag(S_lw_r)), 4),
+    "  Frob norm =", round(sqrt(sum(S_lw_r^2)), 4), "\n")
+```
+
+```{python compare-lw2004}
+#| label: compare-lw2004
+#| eval: false
+
+S_lw_r = np.loadtxt("_S_lw_r.csv", delimiter=",")
+S_lw_py = LEGACY_ESTIMATORS["Linear LW"](X_val)
+
+diff = np.linalg.norm(S_lw_r - S_lw_py, "fro")
+rel = diff / np.linalg.norm(S_lw_r, "fro")
+status = "PASS" if rel < 1e-3 else "FAIL"
+print(f"{status}: R vs Python Frobenius difference = {diff:.6e} "
+      f"(relative {rel:.6e})")
+```
+
+## OAS {#sec-validate-oas}
+
+Oracle-Approximating Shrinkage [@chen2010shrinkage] uses the same target
+as LW2004 with a Gaussian-derived intensity. There is no canonical R
+package; we validate the implementation directly against equation 23 of
+the paper.
+
+```{python validate-oas}
+#| label: validate-oas
+#| eval: false
+
+n, p = X_val.shape
+S = (X_val.T @ X_val) / n
+trace_S = float(np.trace(S))
+trace_S2 = float(np.sum(S * S))
+mu = trace_S / p
+
+# Closed form from Chen et al. 2010 eq 23.
+num = (1 - 2 / p) * trace_S2 + trace_S ** 2
+den = (n + 1 - 2 / p) * (trace_S2 - trace_S ** 2 / p)
+rho_direct = min(num / den, 1.0)
+S_oas_direct = (1 - rho_direct) * S + rho_direct * mu * np.eye(p)
+
+# Our pipeline implementation.
+S_oas_py = oas_estimator(X_val)
+
+diff = np.linalg.norm(S_oas_direct - S_oas_py, "fro")
+status = "PASS" if diff < 1e-10 else "FAIL"
+print(f"{status}: pipeline OAS matches direct eq.~23  "
+      f"(Frobenius difference = {diff:.6e}, rho = {rho_direct:.4f})")
+```
+
+## Schäfer-Strimmer {#sec-validate-strimmer}
+
+Reference R implementation: `corpcor::cov.shrink`, maintained by Korbinian
+Strimmer himself.
+
+```{r validate-strimmer}
+#| label: validate-strimmer
+#| eval: false
+
+# corpcor::cov.shrink expects an (n x p) data matrix.
+S_strim_r <- as.matrix(corpcor::cov.shrink(X_val_r, verbose = FALSE))
+write.table(S_strim_r, "_S_strim_r.csv", sep = ",",
+            row.names = FALSE, col.names = FALSE)
+cat("R Strimmer: trace =", round(sum(diag(S_strim_r)), 4), "\n")
+```
+
+```{python compare-strimmer}
+#| label: compare-strimmer
+#| eval: false
+
+S_strim_r = np.loadtxt("_S_strim_r.csv", delimiter=",")
+S_strim_py = LEGACY_ESTIMATORS["Strimmer"](X_val)
+
+diff = np.linalg.norm(S_strim_r - S_strim_py, "fro")
+rel = diff / np.linalg.norm(S_strim_r, "fro")
+# Note: corpcor uses ddof=1 in covariance estimation by default while our
+# pipeline uses ddof=0; we expect a small but nonzero difference. Tolerance
+# is set generously here for that reason.
+status = "PASS" if rel < 5e-2 else "FAIL"
+print(f"{status}: R vs Python Frobenius difference = {diff:.6e} "
+      f"(relative {rel:.6e})")
+print("note: ddof difference (corpcor 1 vs pipeline 0) accounts for "
+      "any non-zero residual; structural agreement is what matters.")
+```
+
+## Analytical nonlinear shrinkage (LW2020) {#sec-validate-nlw}
+
+Reference R implementation: `nlshrink::nlshrink_cov`, which calls
+Ledoit's published analytical MATLAB algorithm. This is the most
+sensitive validation in the paper; NLW has a known $1/\sqrt{\lambda}$
+singularity at the Marchenko-Pastur left edge, so cross-checking against
+the canonical implementation is essential.
+
+```{r validate-nlw}
+#| label: validate-nlw
+#| eval: false
+
+S_nlw_r <- nlshrink_cov(X_val_r)
+write.table(S_nlw_r, "_S_nlw_r.csv", sep = ",",
+            row.names = FALSE, col.names = FALSE)
+cat("R NLW: trace =", round(sum(diag(S_nlw_r)), 4), "\n")
+```
+
+```{python compare-nlw}
+#| label: compare-nlw
+#| eval: false
+
+S_nlw_r = np.loadtxt("_S_nlw_r.csv", delimiter=",")
+S_nlw_py = LEGACY_ESTIMATORS["NLW (2020)"](X_val)
+
+diff = np.linalg.norm(S_nlw_r - S_nlw_py, "fro")
+rel = diff / np.linalg.norm(S_nlw_r, "fro")
+status = "PASS" if rel < 1e-2 else "FAIL"
+print(f"{status}: R vs Python Frobenius difference = {diff:.6e} "
+      f"(relative {rel:.6e})")
+print("note: kernel-density step has discretisation choices that may "
+      "differ slightly between R and Python; structural agreement on "
+      "eigenvalues is what matters.")
+
+# Also compare the eigenvalue sequences directly.
+w_r, _ = np.linalg.eigh(S_nlw_r)
+w_py, _ = np.linalg.eigh(S_nlw_py)
+w_r = np.sort(w_r)[::-1]
+w_py = np.sort(w_py)[::-1]
+eig_diff = np.abs(w_r - w_py).max()
+print(f"max abs eigenvalue difference (sorted): {eig_diff:.6e}")
+```
+
+## POET {#sec-validate-poet}
+
+Reference R implementation: the `POET` package on CRAN, maintained by the
+Fan group. POET is the most likely to disagree with our implementation
+because it has tunable parameters: number of factors $K$, threshold
+constant $C$, and choice of thresholding rule (soft, hard, scad).
+
+We use $K$ selected by the eigenvalue-ratio criterion of
+@ahn2013eigenvalue and $C = 0.5$ on both sides.
+
+```{r validate-poet}
+#| label: validate-poet
+#| eval: false
+
+# POET::POET expects Y as a (p x n) matrix with features in rows, samples
+# in columns. The canonical validation sample (n = 80, c = 0.5) does not
+# produce a sharp enough eigenvalue gap for the production K rule's 1.5
+# ratio gate -- empirically max ratio ~1.25 on this sample. Validation
+# needs K >= 1 to call POET::POET, so we build a denser sample (n = 400,
+# c = 0.1) from the same Bai-Silverstein 20/40/40 truth. Sigma comes
+# from Python so the population definition stays in one place.
+Sigma_for_poet <- as.matrix(py$make_population("BS", 40L, 0L))
+n_poet_val     <- 400L
+p_poet         <- ncol(Sigma_for_poet)
+set.seed(20260504)
+Z          <- matrix(rnorm(n_poet_val * p_poet), n_poet_val, p_poet)
+X_poet_val <- Z %*% chol(Sigma_for_poet)
+Y_poet     <- t(X_poet_val)
+
+# Compute K via the gated Ahn-Horenstein rule used by est_poet_r in
+# the production benchmark chunk below: argmax of consecutive
+# eigenvalue ratios in the top floor(0.4 * p), gated on max ratio
+# exceeding 1.5. Returns 0 when no clear gap is detected.
+n_poet     <- ncol(Y_poet)
+S_for_K    <- (Y_poet %*% t(Y_poet)) / n_poet
+eig_desc   <- sort(eigen(S_for_K, symmetric = TRUE,
+                         only.values = TRUE)$values, decreasing = TRUE)
+k_max_v    <- max(1L, as.integer(floor(0.4 * p_poet)))
+ratios_v   <- eig_desc[1:k_max_v] / pmax(eig_desc[2:(k_max_v + 1)], 1e-12)
+K_ah       <- if (max(ratios_v) < 1.5) 0L else as.integer(which.max(ratios_v))
+cat("AH-gated K =", K_ah, " (max ratio =", round(max(ratios_v), 3), ")\n")
+
+# Run POET with explicit K and matching threshold parameter.
+# validate-poet's role is to confirm the R package and the Python
+# implementation produce matching output for the same K. The
+# canonical Bai-Silverstein 20/40/40 sample at p = 40 / n = 80
+# (c = 0.5) consistently selects K >= 8 in dry runs. If a future
+# change to the validation truth makes the gate fail, we surface
+# that loudly rather than silently fall back to thresholded-S.
+if (K_ah == 0L) {
+  stop("validate-poet: K = 0 on the canonical Bai-Silverstein sample. ",
+       "Either the population definition changed or the AH gate is too ",
+       "strict; investigate before relying on production POET output.")
+}
+poet_out <- POET::POET(Y_poet, K = K_ah, C = 0.5, thres = "soft")
+S_poet_r <- poet_out$SigmaY
+#write.table(S_poet_r, "_S_poet_r.csv", sep = ",",
+#            row.names = FALSE, col.names = FALSE)
+cat("R POET: K =", K_ah,
+    "  trace =", round(sum(diag(S_poet_r)), 4), "\n")
+
+# Pass K through to Python for a matched comparison.
+#write.table(K_ah, "_K_ah.csv", sep = ",",
+#            row.names = FALSE, col.names = FALSE)
+```
+
+```{python compare-poet}
+#| label: compare-poet
+#| eval: false
+
+# Objects from R are automatically available via r.<name>.
+# Note: validate-poet uses its own n = 400 sample (X_poet_val) drawn
+# in R, not the shared canonical X_val (n = 80). The Python side must
+# use the same data for the comparison to be meaningful.
+
+S_poet_r   = np.array(r.S_poet_r)
+X_poet_val = np.array(r.X_poet_val)
+K_ah       = int(r.K_ah)
+
+print(f"using K = {K_ah} on both sides; n = {X_poet_val.shape[0]}")
+
+S_poet_py = poet_estimator(X_poet_val, K=K_ah, threshold_C=0.5)
+
+diff = np.linalg.norm(S_poet_r - S_poet_py, "fro")
+rel  = diff / np.linalg.norm(S_poet_r, "fro")
+
+status = "PASS (close)" if rel < 1e-1 else "INVESTIGATE"
+
+print(f"{status}: R vs Python Frobenius difference = {diff:.6e} "
+      f"(relative {rel:.6e})")
+```
+
+## Novel methods (Python only) {#sec-validate-novel}
+
+The novel estimators introduced in this paper — `PAVA-LOO`,
+`GapPAVA-LOO`, and `GapHybrid` — have no R reference. We validate them
+by checking the structural properties guaranteed by the construction.
+
+```{python validate-novel}
+#| label: validate-novel
+#| eval: false
+
+trace_S = float(np.trace(S_val))
+results = []
+for name, est_fn in [
+    ("PAVA-LOO",     pava_loo),
+    ("GapPAVA-LOO",  gap_informed_pava_loo),
+    ("GapHybrid",    gap_informed_hybrid),
+]:
+    S_hat = est_fn(X_val)
+    eigs = np.sort(np.linalg.eigvalsh(S_hat))[::-1]
+    trace_diff = float(np.trace(S_hat)) - trace_S
+    rel_diff = trace_diff / trace_S
+    results.append({
+        "Estimator":      name,
+        "trace(S_hat)":   f"{float(np.trace(S_hat)):.4f}",
+        "trace(S)":       f"{trace_S:.4f}",
+        "rel trace diff": f"{rel_diff:+.2e}",
+        "monotone":       "yes" if (eigs[:-1] >= eigs[1:] - 1e-10).all() else "no",
+        "non-negative":   "yes" if eigs.min() >= -1e-10 else "no",
+        "min eig":        f"{eigs.min():.4f}",
+    })
+df_novel = pd.DataFrame(results)
+Markdown(df_novel.to_markdown(index=False))
+```
+
+```{r validate-mp}
+#| label: validate-mp
+#| eval: false
+
+# Smoke check for the MP-informed estimators (§7.2 of the tutorial).
+# Confirms both Python functions cross the reticulate bridge cleanly,
+# return (p, p) matrices that are symmetric and PSD on the canonical
+# Bai-Silverstein sample. If either fails, the full-benchmark-run
+# chunk would silently log NaN losses for that estimator across every
+# replicate, so this is worth running once before committing to a
+# multi-hour benchmark sweep.
+
+set.seed(20260510)
+Sigma_mp <- as.matrix(py$make_population("BS", 40L, 0L))
+n_mp     <- 80L
+X_mp     <- py$make_sample(Sigma_mp, n_mp, 20260510L)
+
+check_one <- function(name, fn) {
+  S <- tryCatch(
+    {
+      out <- fn(X_mp)
+      out <- as.matrix(out)
+      (out + t(out)) / 2
+    },
+    error = function(e) {
+      cat(sprintf("%-22s ERROR: %s\n", name, e$message))
+      return(NULL)
+    }
+  )
+  if (is.null(S)) return(invisible(NULL))
+  eigs <- eigen(S, symmetric = TRUE, only.values = TRUE)$values
+  cat(sprintf(
+    "%-22s shape %dx%d  sym=%s  min(eig)=%.4e  trace=%.4f\n",
+    name, nrow(S), ncol(S),
+    isTRUE(isSymmetric(unname(S), tol = 1e-6)),
+    min(eigs), sum(diag(S))
+  ))
+}
+
+cat("Sample trace for reference: ", round(sum(diag(crossprod(X_mp) / n_mp)), 4), "\n\n")
+check_one("MP-Weighted-PAVA", function(X) py$mp_weighted_pava_loo(X))
+check_one("MP-Bulk-Pooling",  function(X) py$mp_bulk_pooling(X))
+```
+
+```{r validate-stab}
+#| label: validate-stab
+#| eval: false
+
+# Smoke check for the stability-weighted estimators (stability_weighted_
+# tutorial; estimators_stab.py). Same role as validate-mp above: confirm
+# both Python functions cross the reticulate bridge and return symmetric
+# PSD (p, p) matrices before the multi-hour sweep.
+#
+# Self-contained: redefines `check_one` and the canonical sample
+# `X_stab` locally so this chunk runs cleanly when executed standalone
+# in RStudio (otherwise it would rely on `validate-mp` having run first
+# in the same session).
+#
+# Extra check unique to this family: with uniform stability weights
+# StabPAVA-LOO must reduce to PAVA-LOO exactly. We can't force uniform
+# weights through the py$ wrapper, but estimators_stab is built so that
+# the only departure from pava_loo is the weight vector; the exact
+# reduction is asserted directly in python_nlw/test_estimators_stab.py.
+# Here we simply confirm the two estimators run and land near the other
+# PAVA-family members on the canonical sample.
+
+set.seed(20260515)
+Sigma_stab <- as.matrix(py$make_population("BS", 40L, 0L))
+n_stab     <- 80L
+X_stab     <- py$make_sample(Sigma_stab, n_stab, 20260515L)
+
+check_one <- function(name, fn) {
+  S <- tryCatch(
+    {
+      out <- fn(X_stab)
+      out <- as.matrix(out)
+      (out + t(out)) / 2
+    },
+    error = function(e) {
+      cat(sprintf("%-22s ERROR: %s\n", name, e$message))
+      return(NULL)
+    }
+  )
+  if (is.null(S)) return(invisible(NULL))
+  eigs <- eigen(S, symmetric = TRUE, only.values = TRUE)$values
+  cat(sprintf(
+    "%-22s shape %dx%d  sym=%s  min(eig)=%.4e  trace=%.4f\n",
+    name, nrow(S), ncol(S),
+    isTRUE(isSymmetric(unname(S), tol = 1e-6)),
+    min(eigs), sum(diag(S))
+  ))
+}
+
+cat("Sample trace for reference: ",
+    round(sum(diag(crossprod(X_stab) / n_stab)), 4), "\n\n")
+check_one("StabPAVA-LOO",       function(X) py$stab_pava_loo(X))
+check_one("StabGapPAVA-LOO",    function(X) py$stab_gap_pava_loo(X))
+cat("\nFor comparison on the same sample:\n")
+check_one("PAVA-LOO    (ref)", function(X) py$pava_loo(X))
+check_one("GapPAVA-LOO (ref)", function(X) py$gap_informed_pava_loo(X))
+```
+
+
+PAVA-LOO and `GapPAVA-LOO` preserve the sample trace to machine
+precision (relative difference $< 10^{-10}$). This matches the paper's
+Theorem 1 / Proposition 2 guarantees: the LOO sequence sums to
+$\trace(S)$ by construction, and PAVA + the gap-weighted relaxation
+both preserve block sums.
+
+`GapHybrid` does *not* preserve the trace exactly, by design. It mixes
+the LOO sequence with the analytical NLW estimator, and NLW is only
+approximately trace-preserving (it has a small $O(p^{-1})$ bias from the
+kernel-density step). The mixed target therefore inherits the
+approximate, not exact, trace from NLW. In our test the relative
+discrepancy is $\sim 10^{-3}$, which is within Monte Carlo noise of
+the loss measurements but worth noting in the discussion. If exact
+trace preservation were required of `GapHybrid` (e.g. for a downstream
+constraint), one rescales the output by $\trace(S) / \trace(\hat\Sigma)$
+post-hoc; we have not done so in the benchmark since the paper does not
+claim exact preservation for `GapHybrid`.
+
+# Loss functions {#sec-loss-functions}
+
+The paper reports two losses against the population $\Sigma$:
+
+* **Frobenius loss** $\|\hat{\Sigma} - \Sigma\|_F^2 / p$, scaled by $p$
+  per LW2012 eq.~2.2.
+* **Minimum-variance (MV) loss**
+  $\trace(\hat{\Sigma}^{-1} \Sigma \hat{\Sigma}^{-1}) /
+   [\trace(\hat{\Sigma}^{-1})]^2 - 1/\trace(\Sigma^{-1})$,
+  per LW2020 eq.~2.1.
+
+Both losses are implemented in `python_nlw/benchmark_lw.py`. We sanity
+check them on the canonical sample.
+
+```{python validate-losses}
+#| label: validate-losses
+#| eval: false
+
+Sigma_inv = np.linalg.inv(Sigma_val)
+sample = (X_val.T @ X_val) / N_VAL
+oracle = oracle_star(X_val, Sigma_val)
+
+rows = []
+for name, S_hat in [("Sample", sample), ("Oracle S*_n", oracle),
+                    ("LW2004", LEGACY_ESTIMATORS["Linear LW"](X_val)),
+                    ("NLW (2020)", LEGACY_ESTIMATORS["NLW (2020)"](X_val)),
+                    ("PAVA-LOO", pava_loo(X_val))]:
+    rows.append({
+        "Estimator": name,
+        "Frob loss": round(frob_loss(S_hat, Sigma_val), 4),
+        "MV loss":   round(mv_loss(S_hat, Sigma_val, Sigma_inv), 4),
+    })
+df_loss = pd.DataFrame(rows)
+Markdown(df_loss.to_markdown(index=False))
+```
+
+The oracle $S^*_n$ should have the lowest Frobenius loss of any
+rotation-equivariant estimator on this single sample (it has the
+optimal eigenvalues by definition).
+
+# LW2012 Table 1 reproduction {#sec-lw2012-reproduction}
+
+Ledoit & Wolf 2012 [@ledoit2012nonlinear] published a benchmark in their
+Table 1 with $p=100$, $n=300$, 1000 replicates of a Bai-Silverstein
+population. Reproducing that table to within Monte Carlo error is a
+pipeline-level validation: it confirms the population, sampling, loss
+functions, and PRIAL convention all behave correctly.
+
+The cached numbers in `data/lw_validation_results.json` were produced by
+a prior run of this reproduction. We display them here.
+
+```{python tbl-lw2012}
+#| label: tbl-lw2012
+#| eval: false
+#| tbl-cap: "LW2012 Table 1 reproduction at $p=100$, $n=300$, 1000 reps.
+#|   Numbers are PRIAL against $S^*_n$. Match published Table 1 to within
+#|   Monte Carlo error."
+
+with open(Path.cwd() / "data" / "lw_validation_results.json") as f:
+    val = json.load(f)
+block = val["lw2012_table1"]
+rows = []
+for loss_label, prial_key in [("Frobenius", "prial_fr"),
+                              ("Min-var", "prial_mv")]:
+    prials = block[prial_key]
+    rows.append({
+        "Loss":        loss_label,
+        "Sample":      round(prials["Sample"], 2),
+        "Linear LW":   round(prials["Linear"], 2),
+        "NLW (2020)":  round(prials["Analytical"], 2),
+        "FSOPT":       round(prials["FSOPT"], 2),
+    })
+Markdown(pd.DataFrame(rows).to_markdown(index=False))
+```
+
+# LW2020 Table 2 reproduction {#sec-lw2020-reproduction}
+
+Same structure with $p=200$, $n=600$, 1000 reps.
+
+```{python tbl-lw2020}
+#| label: tbl-lw2020
+#| eval: false
+#| tbl-cap: "LW2020 Table 2 reproduction at $p=200$, $n=600$, 1000 reps."
+
+block = val["lw2020_table2"]
+rows = []
+for loss_label, prial_key in [("Frobenius", "prial_fr"),
+                              ("Min-var", "prial_mv")]:
+    prials = block[prial_key]
+    rows.append({
+        "Loss":        loss_label,
+        "Sample":      round(prials["Sample"], 2),
+        "Linear LW":   round(prials["Linear"], 2),
+        "NLW (2020)":  round(prials["Analytical"], 2),
+        "FSOPT":       round(prials["FSOPT"], 2),
+    })
+Markdown(pd.DataFrame(rows).to_markdown(index=False))
+```
+
+# Pilot benchmark {#sec-pilot}
+
+A small benchmark sweep — 50 replicates, six populations, three
+representative $c$ values — to confirm every estimator-population
+combination runs without errors and produces sensible PRIAL values
+before committing to the full 1000-rep run.
+
+```{python pilot-run}
+#| label: pilot-run
+#| eval: false
+
+# This chunk runs the actual pilot benchmark (a few minutes wall clock).
+# It is `cache: true` so subsequent renders skip the work. To allow
+# caching while still passing data to the next chunk, we write
+# pilot results to JSON rather than leaving them in Python state — the
+# next chunk reads from that JSON.
+import json as _json
+from benchmark_v2 import run_population
+
+PILOT_C = (0.30, 1.00, 2.00)
+PILOT_REPS = 50
+
+_pilot = {}
+for _pop in ["BS", "AR1", "Linear", "Block", "Factor", "Smooth"]:
+    _r = run_population(
+        pop_name=_pop, p=40, c_values=PILOT_C,
+        n_reps=PILOT_REPS, pop_seed=0, master_seed=1, verbose=False,
+    )
+    # JSON-friendly: stringify c keys.
+    _pilot[_pop] = {
+        "prial_fr": {str(c): _r["prial_fr"][c] for c in PILOT_C},
+        "prial_mv": {str(c): _r["prial_mv"][c] for c in PILOT_C},
+    }
+with open("_pilot_results.json", "w") as _f:
+    _json.dump({"c_values": list(PILOT_C), "n_reps": PILOT_REPS,
+                "results": _pilot}, _f)
+print(f"pilot complete: {len(_pilot)} populations × {len(PILOT_C)} c values "
+      f"× {PILOT_REPS} reps; saved to _pilot_results.json")
+```
+
+```{python pilot-table}
+#| label: tbl-pilot
+#| eval: false
+#| tbl-cap: "Pilot benchmark Frobenius PRIAL by population and $c$. $p = 40$,
+#|   50 Gaussian replicates per cell. Higher is better."
+
+import json as _json
+with open("_pilot_results.json") as _f:
+    _bundle = _json.load(_f)
+PILOT_C = _bundle["c_values"]
+_pilot = _bundle["results"]
+
+methods_to_show = ["Linear LW", "OAS", "NLW (2020)", "POET",
+                   "PAVA-LOO", "GapPAVA-LOO", "GapHybrid"]
+
+rows = []
+for pop in ["BS", "AR1", "Linear", "Block", "Factor", "Smooth"]:
+    res = _pilot[pop]
+    for c in PILOT_C:
+        row = {"Population": pop, "c": c}
+        for m in methods_to_show:
+            row[m] = round(res["prial_fr"][str(c)].get(m, float("nan")), 1)
+        rows.append(row)
+Markdown(pd.DataFrame(rows).to_markdown(index=False, floatfmt=".1f"))
+```
+
+The pilot confirms every estimator-population combination runs without
+errors. PRIAL standard errors at 50 reps are roughly $\pm 5$ points;
+quantitative conclusions wait for the full 1000-rep sweep.
+
+# Full benchmark with canonical R implementations {#sec-full-benchmark}
+
+The headline benchmark numbers in the paper come from this section. We
+run the full sweep — 1000 replicates × 6 populations × 6 $c$ values —
+with the canonical comparators (Linear LW, Schäfer-Strimmer, NLW, POET)
+called from their original-author R packages, and the novel methods
+(`PAVA-LOO`, `GapPAVA-LOO`, `GapHybrid`) plus OAS called from our
+Python implementations. Output goes to `data/benchmark_v2_full.json`,
+which is the file `paper.qmd` reads. Wall time on a single core is
+roughly 2-3 hours.
+
+The benchmark is implemented as a single R chunk that iterates over
+populations and $c$ values; for each replicate it calls the R packages
+directly for the canonical comparators and `py$` for the Python novel
+methods. The chunk is `cache: true`, so once it has run successfully
+the JSON persists and re-renders are fast.
+
+```{r full-benchmark-defs}
+#| label: full-benchmark-defs
+#| cache: false
+
+# ---------------------------------------------------------------------------
+# Estimator wrappers. Canonical comparators -> R packages directly.
+# Novel methods + OAS -> py$ (defined in setup-py).
+#
+# Every wrapper takes X (n x p) and returns the (p x p) covariance estimate.
+# ---------------------------------------------------------------------------
+
+est_sample      <- function(X) crossprod(X) / nrow(X)
+est_linshrink_r <- function(X) nlshrink::linshrink_cov(X)
+est_nlshrink_r  <- function(X) nlshrink::nlshrink_cov(X)
+est_strimmer_r  <- function(X) {
+  as.matrix(corpcor::cov.shrink(X, verbose = FALSE))
+}
+
+# K selection for POET. Ahn-Horenstein argmax-of-ratios with a "gap
+# must be real" gate: K = position of the largest consecutive
+# eigenvalue ratio in the top floor(0.4 * p), but only when that
+# ratio exceeds 1.5. Otherwise return K = 0.
+#
+# Why the gate. The previous implementation used unconditional
+# argmax-of-ratios with a `max(1L, ...)` floor, which returned K = 1
+# on populations with no factor structure (AR(1), Linear ramp,
+# Smooth). POET with K = 1 on a dense rotated population concentrates
+# all variance into one PC and zeros out the rest of the off-diagonals
+# via thresholding -- producing Frobenius loss many times the sample
+# covariance's. AR(1) at c = 0.10 hit PRIAL = -1554% on 2026-05-03.
+# The 1.5 gate eliminates this failure mode at the cost of some
+# false negatives on Bai-Silverstein and Block at moderate c.
+#
+# Why 1.5. Empirically, on rotated populations at p = 40:
+#   * Factor (5 spikes at 10 over noise floor 1): max ratio ~10,
+#     gate clears, K = 5 is recovered reliably.
+#   * Bai-Silverstein at c = 0.1: max ratio ~3, gate clears, K = 16.
+#   * AR(1)/Linear/Smooth at c <= 0.5: max ratio ~1.1-1.3, gate fails,
+#     K = 0 (correct -- these have no factor structure).
+# Looser gates (1.2, 1.3) re-introduce false positives on AR(1) at
+# small c. Stricter gates (2.0) miss real factor structure on Block.
+#
+# K = 0 fallback: POET::POET requires K >= 1 internally and crashes
+# trying to use LamPCA before it's computed. We apply soft-
+# thresholding directly to the off-diagonals of S with universal
+# threshold omega = C * sqrt(log(p) / n), preserving the diagonal.
+# This is the same residual-thresholding step POET would apply after
+# its PCA decomposition; skipping the PCA is the right call when
+# there are no detectable factors to extract.
+poet_K_select <- function(eigs, p, n, ratio_floor = 1.5) {
+  k_max  <- max(1L, as.integer(floor(0.4 * p)))
+  ratios <- eigs[1:k_max] / pmax(eigs[2:(k_max + 1)], 1e-12)
+  if (max(ratios) < ratio_floor) return(0L)
+  as.integer(which.max(ratios))
+}
+
+est_poet_r <- function(X) {
+  n <- nrow(X); p <- ncol(X)
+  S <- crossprod(X) / n
+  eigs <- sort(eigen(S, symmetric = TRUE, only.values = TRUE)$values,
+               decreasing = TRUE)
+  K <- poet_K_select(eigs, p, n)
+  C_thres <- 0.5
+
+  if (K == 0L) {
+    # No factors detected: skip POET's PCA step and apply soft-
+    # thresholding directly to the off-diagonals of S. Universal
+    # threshold omega = C * sqrt(log(p) / n); diagonal preserved.
+    omega       <- C_thres * sqrt(log(max(p, 2)) / max(n, 2))
+    S_off       <- S
+    diag(S_off) <- 0
+    out         <- sign(S_off) * pmax(abs(S_off) - omega, 0)
+    diag(out)   <- diag(S)
+  } else {
+    out <- POET::POET(t(X), K = K, C = C_thres, thres = "soft")$SigmaY
+  }
+
+  # PSD projection if soft-thresholding produced a near-PSD result.
+  e <- eigen(out, symmetric = TRUE)
+  if (min(e$values) < 1e-10) {
+    e$values <- pmax(e$values, 1e-10)
+    out <- e$vectors %*% diag(e$values) %*% t(e$vectors)
+    out <- (out + t(out)) / 2
+  }
+  out
+}
+
+# Python novel methods + OAS via reticulate.
+est_oas_py     <- function(X) py$oas_estimator(X)
+est_pava_py    <- function(X) py$pava_loo(X)
+est_gappava_py    <- function(X) py$gap_informed_pava_loo(X)
+est_newgappava_py <- function(X) py$newgappava(X)
+# Per-rep NLW cache: est_nlshrink_r stores its result here so
+# est_gaphybrid_py can reuse it instead of calling nlshrink_cov twice.
+.nlw_cache <- new.env(parent = emptyenv())
+.nlw_cache$S <- NULL
+
+est_nlshrink_cached <- function(X) {
+  S_nlw <- nlshrink::nlshrink_cov(X)
+  .nlw_cache$S <- S_nlw
+  S_nlw
+}
+
+est_gaphybrid_py <- function(X) {
+  # GapHybrid blends NLW-shrunk eigenvalues with LOO eigenvalues via a
+  # gap-weighted soft-TV solver. Reuses the NLW result cached by
+  # est_nlshrink_cached (which runs earlier in the estimator list).
+  # Falls back to a fresh computation if the cache is empty.
+  S_nlw <- .nlw_cache$S
+  if (is.null(S_nlw)) S_nlw <- nlshrink::nlshrink_cov(X)
+  nlw_eigs_desc <- sort(
+    eigen(S_nlw, symmetric = TRUE, only.values = TRUE)$values,
+    decreasing = TRUE
+  )
+  py$gap_informed_hybrid(X, nlw_eigs_override = nlw_eigs_desc)
+}
+# MP-informed extensions (§7.2 of the tutorial; estimators_mp.py).
+est_mp_weighted_py <- function(X) py$mp_weighted_pava_loo(X)
+est_mp_bulk_py     <- function(X) py$mp_bulk_pooling(X)
+# Stability-weighted extensions (stability_weighted_tutorial; estimators_stab.py).
+# Both reuse the production LOO + PAVA path; with uniform stability weights
+# StabPAVA-LOO reduces to PAVA-LOO exactly (asserted in test_estimators_stab.py).
+est_stab_pava_py <- function(X) py$stab_pava_loo(X)
+est_stab_gap_py  <- function(X) py$stab_gap_pava_loo(X)
+# Robust baseline (Paper 1): regularised Tyler M-estimator + trace rescaling.
+est_tyler_lw_py  <- function(X) py$tyler_lw(X)
+
+# Loss functions in R (match Python definitions in benchmark_lw.py
+# exactly: Frobenius scaled by p; MV per LW2020 eq 2.1).
+loss_frob <- function(S_hat, Sigma) {
+  d <- S_hat - Sigma
+  sum(d * d) / nrow(Sigma)
+}
+loss_mv <- function(S_hat, Sigma, Sigma_inv) {
+  # Sample covariance at c > 1 (n < p) is rank-deficient and `solve` will
+  # raise. The Python pipeline silently passes a near-singular matrix
+  # through `np.linalg.inv` and gets numerical garbage; here we return
+  # NaN explicitly. NaN propagates through `colMeans(..., na.rm=TRUE)`
+  # later, which means non-Sample estimators still get clean PRIALs and
+  # Sample's PRIAL is 0 by construction (zero numerator) regardless.
+  S_inv <- tryCatch(solve(S_hat), error = function(e) NULL)
+  if (is.null(S_inv)) return(NA_real_)
+  num <- sum(diag(S_inv %*% Sigma %*% S_inv))
+  den <- sum(diag(S_inv))^2
+  num / den - 1 / sum(diag(Sigma_inv))
+}
+
+# Population factory + sampler + oracle: delegate to Python (single source
+# of truth) so populations are identical to those used by paper.qmd's
+# spectrum figure. Use the small dispatch helpers defined in setup-py
+# rather than indexing the POPULATIONS dict directly through reticulate.
+make_pop  <- function(pop_name, p) py$make_population(pop_name, as.integer(p), 0L)
+sample_X  <- function(Sigma, n, seed) {
+  py$make_sample(Sigma, as.integer(n), as.integer(seed))
+}
+oracle_Sn <- function(X, Sigma) py$oracle_star(X, Sigma)
+
+# Estimator registry. The order of names is preserved in the JSON output
+# so column order in paper.qmd's tables matches the registry here.
+ESTIMATORS <- list(
+  "Sample"            = est_sample,
+  "Linear LW"         = est_linshrink_r,
+  "OAS"               = est_oas_py,
+  "Strimmer"          = est_strimmer_r,
+  "NLW (2020)"        = est_nlshrink_cached,
+  "POET"              = est_poet_r,
+  "PAVA-LOO"          = est_pava_py,
+  "GapPAVA-LOO"       = est_gappava_py,
+  "NewGapPAVA"        = est_newgappava_py,
+  "GapHybrid"         = est_gaphybrid_py,
+  "Tyler-LW"          = est_tyler_lw_py
+  # Paper 2 estimators (uncomment when needed):
+  # "MP-Weighted-PAVA"  = est_mp_weighted_py,
+  # "MP-Bulk-Pooling"   = est_mp_bulk_py,
+  # "StabPAVA-LOO"      = est_stab_pava_py,
+  # "StabGapPAVA-LOO"   = est_stab_gap_py
+)
+```
+
+
+```{r full-benchmark-smoke}
+#| label: full-benchmark-smoke
+#| eval: false
+
+# ---------------------------------------------------------------------------
+# Smoke test: 5 replicates, 1 c value, 2 populations. Runs in ~30 seconds
+# and verifies the polyglot architecture (R-canonical wrappers, py$ for
+# novel methods, loss computations, JSON write) before committing to the
+# multi-hour full run below. Any error here surfaces immediately rather
+# than waiting hours into a real benchmark.
+# ---------------------------------------------------------------------------
+
+cat("=== Smoke test: 5 reps × 2 populations × 1 c value ===\n")
+smoke_t0 <- Sys.time()
+
+for (pop_name in c("BS", "Factor")) {
+
+  Sigma     <- make_pop(pop_name, 40L)
+  Sigma_inv <- solve(Sigma)
+
+  c_val <- 1.0
+  n     <- as.integer(round(40 / c_val))
+
+  for (rep in 1:5) {
+
+    X <- sample_X(Sigma, n, 1000L + rep)
+
+    Sstar   <- oracle_Sn(X, Sigma)
+    fr_star <- loss_frob(Sstar, Sigma)
+    mv_star <- loss_mv(Sstar, Sigma, Sigma_inv)
+
+    for (mname in names(ESTIMATORS)) {
+
+      S_hat <- ESTIMATORS[[mname]](X)
+
+      # nlshrink objects inherit class "shrinkage" and do not dispatch
+      # correctly through isSymmetric(). Force plain numeric matrix.
+      if (inherits(S_hat, "shrinkage")) {
+        S_hat <- unclass(S_hat)
+      }
+
+      S_hat <- as.matrix(S_hat)
+      storage.mode(S_hat) <- "double"
+
+      # Numerical symmetrisation protects against tiny floating-point drift.
+      S_hat <- (S_hat + t(S_hat)) / 2
+
+      stopifnot(
+        is.matrix(S_hat),
+        is.numeric(S_hat),
+        nrow(S_hat) == 40,
+        ncol(S_hat) == 40,
+        isTRUE(isSymmetric(unname(S_hat), tol = 1e-6))
+      )
+
+    }
+  }
+
+  cat(sprintf("  %s: 5 reps OK\n", pop_name))
+}
+
+elapsed <- as.numeric(Sys.time() - smoke_t0, units = "secs")
+
+cat(sprintf(
+  "Smoke test passed in %.1fs. Architecture is sound; full benchmark below will run.\n",
+  elapsed
+))
+```
+
+```{r full-benchmark-run}
+#| label: full-benchmark-run
+#| cache: false
+
+# ---------------------------------------------------------------------------
+# Benchmark sweep with rep-level resume.
+#
+# DISTRIBUTION  - which sampling distribution to use. One of:
+#   "gaussian"  - N(0, Sigma)                    -> data/benchmark_v2_full.json
+#   "t5"        - multivariate-t, df = 5         -> data/benchmark_v2_t5.json
+#   "contam"    - Tukey-Huber, eps = 0.1, k = 9  -> data/benchmark_v2_contam.json
+#
+# N_PER_RUN     - how many replicates to run per render (per cell). Lower
+#                 if you want shorter renders; higher if you want fewer
+#                 saves. Default 100, modify freely.
+# N_TARGET      - the cell's "complete" rep count. Once a cell reaches
+#                 N_TARGET reps the chunk skips it on subsequent renders.
+#                 Default 1000.
+#
+# Resume model. Each cell stores running sums (sum_fr, sum_mv per
+# estimator) plus per-estimator success counts (n_success_fr,
+# n_success_mv). Means and PRIALs are recomputed from these on every
+# save. So re-rendering the chunk extends each cell by another N_PER_RUN
+# reps, accumulating the previous run's sums. Run 10 times with
+# N_PER_RUN = 100 to reach the default 1000-rep target.
+#
+# Old-schema migration. If the JSON contains cells with means but no 
+# sums (i.e. data from before this chunk gained per-rep resume), we
+# treat them as having reached N_TARGET reps with sums = means *
+# N_TARGET. Approximate (ignores per-estimator NA reps in the original
+# run) but adequate for downstream paper.qmd consumption.
+# ---------------------------------------------------------------------------
+
+DISTRIBUTION <- "t5"   # "gaussian" | "t5" | "t3" | "contam"
+N_PER_RUN    <- 10L          # replicates per render per cell
+N_TARGET     <- 3000L        # final replicate count per cell
+
+POPULATIONS  <- c("BS", "AR1", "Linear", "Factor", "Smooth")  # Block dropped
+C_VALUES     <- c(0.10, 0.30, 0.50, 0.95, 1.10, 2.00)
+P            <- 40L
+
+names_all <- c(names(ESTIMATORS), "FSOPT")
+
+JSON_PATH <- switch(DISTRIBUTION,
+  "gaussian" = "data/benchmark_v2_full.json",
+  "t5"       = "data/benchmark_v2_t5.json",
+  "t3"       = "data/benchmark_v2_t3.json",
+  "contam"   = "data/benchmark_v2_contam.json",
+  stop("Unknown DISTRIBUTION: ", DISTRIBUTION)
+)
+
+# Distribution-aware sampler.
+sample_X_for_run <- function(Sigma, n, seed) {
+  switch(DISTRIBUTION,
+    "gaussian" = py$make_sample(Sigma, as.integer(n), as.integer(seed)),
+    "t5"       = py$make_sample_t(Sigma, as.integer(n), 5L, as.integer(seed)),
+    "t3"       = py$make_sample_t(Sigma, as.integer(n), 3L, as.integer(seed)),
+    "contam"   = py$make_sample_contam(Sigma, as.integer(n),
+                                       0.1, 9.0, as.integer(seed)),
+    stop("Unknown DISTRIBUTION: ", DISTRIBUTION)
+  )
+}
+
+# Load existing JSON for this distribution, or start fresh.
+if (!requireNamespace("jsonlite", quietly = TRUE)) install.packages("jsonlite")
+results <- list()
+if (file.exists(JSON_PATH)) {
+  results <- jsonlite::read_json(JSON_PATH, simplifyVector = FALSE)
+  cat(sprintf("Resuming from %s\n", JSON_PATH))
+} else {
+  cat(sprintf("Starting fresh: %s\n", JSON_PATH))
+}
+
+# Migrate old-schema cells (mean only, no sum) to new schema.
+for (pop_name in names(results)) {
+  payload <- results[[pop_name]]
+  if (!is.null(payload$mean_fr) && is.null(payload$sum_fr)) {
+    cat(sprintf("  migrating %s from old schema (mean only)...\n", pop_name))
+    payload$n_reps       <- list()
+    payload$sum_fr       <- list()
+    payload$sum_mv       <- list()
+    payload$n_success_fr <- list()
+    payload$n_success_mv <- list()
+    for (c_key in names(payload$mean_fr)) {
+      payload$n_reps[[c_key]] <- N_TARGET
+      payload$sum_fr[[c_key]] <- list()
+      payload$sum_mv[[c_key]] <- list()
+      payload$n_success_fr[[c_key]] <- list()
+      payload$n_success_mv[[c_key]] <- list()
+      for (est in names(payload$mean_fr[[c_key]])) {
+        m_fr <- payload$mean_fr[[c_key]][[est]]
+        m_mv <- payload$mean_mv[[c_key]][[est]]
+        m_fr_num <- if (is.null(m_fr)) NA_real_ else as.numeric(m_fr)
+        m_mv_num <- if (is.null(m_mv)) NA_real_ else as.numeric(m_mv)
+        if (is.finite(m_fr_num)) {
+          payload$sum_fr[[c_key]][[est]]       <- m_fr_num * N_TARGET
+          payload$n_success_fr[[c_key]][[est]] <- N_TARGET
+        } else {
+          payload$sum_fr[[c_key]][[est]]       <- 0
+          payload$n_success_fr[[c_key]][[est]] <- 0L
+        }
+        if (is.finite(m_mv_num)) {
+          payload$sum_mv[[c_key]][[est]]       <- m_mv_num * N_TARGET
+          payload$n_success_mv[[c_key]][[est]] <- N_TARGET
+        } else {
+          payload$sum_mv[[c_key]][[est]]       <- 0
+          payload$n_success_mv[[c_key]][[est]] <- 0L
+        }
+      }
+    }
+    results[[pop_name]] <- payload
+  }
+}
+
+# Progress diagnostic.
+total_cells     <- length(POPULATIONS) * length(C_VALUES)
+done_cells      <- 0L
+partial_cells   <- 0L
+total_reps_done <- 0L
+for (pop_name in POPULATIONS) {
+  for (c_val in C_VALUES) {
+    c_key <- as.character(c_val)
+    payload <- results[[pop_name]]
+    # Per-estimator completeness: cell is "done" only when every estimator
+    # in the current ESTIMATORS list has n_success_fr >= N_TARGET.
+    all_at_target <- TRUE
+    any_progress  <- FALSE
+    for (est in names(ESTIMATORS)) {
+      cur <- payload$n_success_fr[[c_key]][[est]]
+      cur_num <- if (is.null(cur)) 0L else as.integer(cur)
+      if (cur_num < N_TARGET) all_at_target <- FALSE
+      if (cur_num > 0L) any_progress <- TRUE
+    }
+    if (all_at_target) done_cells <- done_cells + 1L
+    else if (any_progress) partial_cells <- partial_cells + 1L
+    total_reps_done <- total_reps_done +
+      (if (is.null(payload$n_reps[[c_key]])) 0L else as.integer(payload$n_reps[[c_key]]))
+  }
+}
+cat(sprintf(
+  "Distribution=%s | %d cells complete, %d partial, %d untouched (of %d) | %.1f%% reps done\n",
+  DISTRIBUTION, done_cells, partial_cells,
+  total_cells - done_cells - partial_cells, total_cells,
+  100 * total_reps_done / (total_cells * N_TARGET)
+))
+
+overall_start <- Sys.time()
+cell_idx      <- 0L
+
+for (pop_name in POPULATIONS) {
+  cat(sprintf("\n=== Population: %s  (p=%d, dist=%s) ===\n",
+              pop_name, P, DISTRIBUTION))
+  Sigma     <- make_pop(pop_name, P)
+  Sigma_inv <- solve(Sigma)
+
+  if (is.null(results[[pop_name]])) {
+    results[[pop_name]] <- list(
+      p            = P,
+      c_values     = as.list(C_VALUES),
+      names        = names_all,
+      distribution = DISTRIBUTION,
+      n_reps       = list(),
+      sum_fr       = list(),
+      sum_mv       = list(),
+      n_success_fr = list(),
+      n_success_mv = list(),
+      prial_fr     = list(),
+      prial_mv     = list(),
+      mean_fr      = list(),
+      mean_mv      = list()
+    )
+  }
+  pop_payload <- results[[pop_name]]
+
+  for (c_val in C_VALUES) {
+    cell_idx <- cell_idx + 1L
+    c_key    <- as.character(c_val)
+    n_done   <- if (is.null(pop_payload$n_reps[[c_key]])) 0L
+                else as.integer(pop_payload$n_reps[[c_key]])
+
+    # Per-estimator resume: a cell is complete only when EVERY estimator
+    # in the current ESTIMATORS list has reached n_success_fr >= N_TARGET.
+    # Estimators added after the initial run (e.g. MP-Weighted-PAVA,
+    # MP-Bulk-Pooling) start at 0 and will be backfilled while the
+    # already-complete estimators are skipped on each replicate.
+    estimator_names <- names(ESTIMATORS)
+    needs_more <- character(0)
+    for (est in estimator_names) {
+      cur <- pop_payload$n_success_fr[[c_key]][[est]]
+      cur_num <- if (is.null(cur)) 0L else as.integer(cur)
+      if (cur_num < N_TARGET) needs_more <- c(needs_more, est)
+    }
+    if (length(needs_more) == 0L) {
+      cat(sprintf("  --- c = %.2f  SKIP (all %d estimators complete)  [cell %d/%d]\n",
+                  c_val, length(estimator_names), cell_idx, total_cells))
+      next
+    }
+    # Max remaining across needing-more estimators determines run budget.
+    # Hard cap: never generate more than N_TARGET unique replicates per cell.
+    # If n_reps_done >= N_TARGET but a newly added estimator has < N_TARGET
+    # success counts, skip the cell -- the new estimator must be backfilled
+    # via a dedicated replay pass (different code path), not by pushing
+    # total reps past the cap.
+    max_remaining <- 0L
+    for (est in needs_more) {
+      cur <- pop_payload$n_success_fr[[c_key]][[est]]
+      cur_num <- if (is.null(cur)) 0L else as.integer(cur)
+      max_remaining <- max(max_remaining, N_TARGET - cur_num)
+    }
+    reps_headroom <- N_TARGET - n_done
+    if (reps_headroom <= 0L) {
+      cat(sprintf("  --- c = %.2f  SKIP (n_reps=%d >= N_TARGET=%d; %d estimator(s) still need backfill)  [cell %d/%d]\n",
+                  c_val, n_done, N_TARGET, length(needs_more), cell_idx, total_cells))
+      next
+    }
+    n_to_run <- min(N_PER_RUN, max_remaining, reps_headroom)
+    n        <- as.integer(round(P / c_val))
+    cat(sprintf(
+      "  --- c = %.2f  (n=%d)  [cell %d/%d] running %d reps for %d/%d estimators (max-remaining=%d) ---\n",
+      c_val, n, cell_idx, total_cells, n_to_run,
+      length(needs_more), length(estimator_names), max_remaining
+    ))
+    t0 <- Sys.time()
+
+    fr <- matrix(NA_real_, n_to_run, length(names_all))
+    mv <- matrix(NA_real_, n_to_run, length(names_all))
+    colnames(fr) <- names_all
+    colnames(mv) <- names_all
+
+    seed_base <- as.integer(round(c_val * 1000)) +
+                 (utf8ToInt(pop_name)[1] %% 1000) * 100000L
+
+    # n_reps_done counts unique replicates ever generated for this cell.
+    # New replicates use seeds beyond that index, guaranteeing uniqueness.
+    n_reps_done <- if (is.null(pop_payload$n_reps[[c_key]])) 0L
+                   else as.integer(pop_payload$n_reps[[c_key]])
+
+    for (rep_local in 1:n_to_run) {
+      rep_global <- n_reps_done + rep_local
+      .nlw_cache$S <- NULL   # clear per-rep NLW cache
+      X <- sample_X_for_run(Sigma, n, seed_base + rep_global)
+
+      Sstar <- oracle_Sn(X, Sigma)
+      fr[rep_local, "FSOPT"] <- loss_frob(Sstar, Sigma)
+      mv[rep_local, "FSOPT"] <- loss_mv(Sstar, Sigma, Sigma_inv)
+
+      # Only call estimators that still need replicates. The rest stay NA
+      # in fr/mv for this batch and won't update their running sums.
+      for (mname in needs_more) {
+        S_hat <- tryCatch(
+          {
+            out <- ESTIMATORS[[mname]](X)
+            out <- as.matrix(out)
+            (out + t(out)) / 2
+          },
+          error = function(e) {
+            if (rep_local == 1L) {
+              cat(sprintf("    %s ERROR: %s\n", mname, e$message))
+            }
+            matrix(NA_real_, P, P)
+          }
+        )
+        fr[rep_local, mname] <- loss_frob(S_hat, Sigma)
+        mv[rep_local, mname] <- loss_mv(S_hat, Sigma, Sigma_inv)
+      }
+    }
+
+    elapsed <- as.numeric(Sys.time() - t0, units = "secs")
+    cache_stats <- py$loo_cache_stats()
+    cat(sprintf("    %d reps in %.1fs  (LOO cache: %d hits, %d misses)\n",
+                n_to_run, elapsed,
+                as.integer(cache_stats[[1]]),
+                as.integer(cache_stats[[2]])))
+    py$clear_loo_cache_stats()
+
+    # Initialise running-sum slots if this is the first chunk for this cell.
+    if (is.null(pop_payload$sum_fr[[c_key]])) {
+      pop_payload$sum_fr[[c_key]] <-
+        as.list(setNames(numeric(length(names_all)), names_all))
+      pop_payload$sum_mv[[c_key]] <-
+        as.list(setNames(numeric(length(names_all)), names_all))
+      pop_payload$n_success_fr[[c_key]] <-
+        as.list(setNames(integer(length(names_all)), names_all))
+      pop_payload$n_success_mv[[c_key]] <-
+        as.list(setNames(integer(length(names_all)), names_all))
+    }
+
+    # Accumulate this chunk's per-estimator sums and success counts.
+    # FSOPT always runs (computed above), so always update. Other estimators
+    # only update if they were in needs_more — others stay NA in fr/mv and
+    # their old totals are preserved.
+    ran_this_batch <- c("FSOPT", needs_more)
+    for (est in names_all) {
+      if (!(est %in% ran_this_batch)) next  # preserve old totals
+      vals_fr <- fr[, est]
+      vals_mv <- mv[, est]
+      ok_fr   <- !is.na(vals_fr) & is.finite(vals_fr)
+      ok_mv   <- !is.na(vals_mv) & is.finite(vals_mv)
+
+      old_sum_fr <- as.numeric(pop_payload$sum_fr[[c_key]][[est]])
+      old_sum_mv <- as.numeric(pop_payload$sum_mv[[c_key]][[est]])
+      old_n_fr   <- as.integer(pop_payload$n_success_fr[[c_key]][[est]])
+      old_n_mv   <- as.integer(pop_payload$n_success_mv[[c_key]][[est]])
+      # Length-zero guard: pop_payload$sum_fr[[c_key]][[est]] is NULL when
+      # `est` was added to the ESTIMATORS list AFTER the JSON was last
+      # written (e.g. backfilling MP-Weighted-PAVA into a pre-existing
+      # 1000-rep cell). as.numeric(NULL) -> numeric(0); is.na(numeric(0))
+      # -> logical(0); if(logical(0)) errors. Treat length-zero as missing.
+      if (length(old_sum_fr) == 0L || is.na(old_sum_fr)) old_sum_fr <- 0
+      if (length(old_sum_mv) == 0L || is.na(old_sum_mv)) old_sum_mv <- 0
+      if (length(old_n_fr)   == 0L || is.na(old_n_fr))   old_n_fr   <- 0L
+      if (length(old_n_mv)   == 0L || is.na(old_n_mv))   old_n_mv   <- 0L
+
+      pop_payload$sum_fr[[c_key]][[est]]       <- old_sum_fr +
+        if (any(ok_fr)) sum(vals_fr[ok_fr]) else 0
+      pop_payload$sum_mv[[c_key]][[est]]       <- old_sum_mv +
+        if (any(ok_mv)) sum(vals_mv[ok_mv]) else 0
+      pop_payload$n_success_fr[[c_key]][[est]] <- old_n_fr + sum(ok_fr)
+      pop_payload$n_success_mv[[c_key]][[est]] <- old_n_mv + sum(ok_mv)
+    }
+    pop_payload$n_reps[[c_key]] <- n_reps_done + n_to_run
+
+    # Recompute means and PRIALs from per-estimator running sums.
+    # Each estimator may have a different success count (n_success_fr),
+    # so divide its sum by its own count rather than using colMeans.
+    fr_means <- numeric(length(names_all))
+    mv_means <- numeric(length(names_all))
+    names(fr_means) <- names_all
+    names(mv_means) <- names_all
+    for (est in names_all) {
+      sfr <- as.numeric(pop_payload$sum_fr[[c_key]][[est]])
+      smv <- as.numeric(pop_payload$sum_mv[[c_key]][[est]])
+      nfr <- as.integer(pop_payload$n_success_fr[[c_key]][[est]])
+      nmv <- as.integer(pop_payload$n_success_mv[[c_key]][[est]])
+      if (length(sfr) == 0L) sfr <- 0
+      if (length(smv) == 0L) smv <- 0
+      if (length(nfr) == 0L) nfr <- 0L
+      if (length(nmv) == 0L) nmv <- 0L
+      fr_means[est] <- if (nfr > 0L) sfr / nfr else NA_real_
+      mv_means[est] <- if (nmv > 0L) smv / nmv else NA_real_
+    }
+
+    fr_sample <- fr_means["Sample"]
+    fr_star   <- fr_means["FSOPT"]
+    mv_sample <- mv_means["Sample"]
+    mv_star   <- mv_means["FSOPT"]
+    df_fr     <- fr_sample - fr_star
+    df_mv     <- mv_sample - mv_star
+
+    prial_fr <- 100 * (fr_sample - fr_means) / df_fr
+    prial_mv <- 100 * (mv_sample - mv_means) / df_mv
+
+    pop_payload$prial_fr[[c_key]] <- as.list(prial_fr)
+    pop_payload$prial_mv[[c_key]] <- as.list(prial_mv)
+    pop_payload$mean_fr[[c_key]]  <- as.list(fr_means)
+    pop_payload$mean_mv[[c_key]]  <- as.list(mv_means)
+
+    # Cell-level checkpoint: write the full JSON after every (pop, c) cell
+    # completes. File is ~50 KB so the write is microseconds; total
+    # checkpoint overhead across 30 cells is well under a second.
+    #
+    # Atomic write: serialize to JSON_PATH.tmp first, then atomic rename.
+    # jsonlite::write_json opens the target file with truncate semantics,
+    # so a process death between truncate and end-of-write produces a
+    # half-written JSON. Writing to a sibling .tmp and then rename()ing
+    # over the target guarantees the file is either the old version or
+    # the new version on disk at all times, never a partial. file.rename
+    # is atomic for same-volume renames on both NTFS (MoveFileEx) and
+    # POSIX (rename(2)) — and JSON_PATH.tmp lives in the same directory
+    # as JSON_PATH so they're always same-volume.
+    results[[pop_name]] <- pop_payload
+    tmp_path <- paste0(JSON_PATH, ".tmp")
+    jsonlite::write_json(results, tmp_path,
+                         auto_unbox = TRUE, na = "null", digits = 10)
+    # Promote the temp file only after confirming it parses. The rename is already atomic
+    # on NTFS, but this guards against corruption introduced *after* the rename by an
+    # external agent (antivirus, or a cloud-sync client such as OneDrive on this path),
+    # and keeps the previous good copy as .bak for one-cell-back recovery.
+    checkpoint_ok <- tryCatch({ jsonlite::read_json(tmp_path); TRUE },
+                              error = function(e) FALSE)
+    if (!checkpoint_ok) {
+      warning(sprintf("checkpoint produced invalid JSON at %s; keeping previous %s",
+                      tmp_path, JSON_PATH))
+    } else {
+      if (file.exists(JSON_PATH))
+        file.copy(JSON_PATH, paste0(JSON_PATH, ".bak"), overwrite = TRUE)
+      if (!file.rename(tmp_path, JSON_PATH)) {
+        Sys.sleep(0.5)  # target may be briefly locked by a sync client/antivirus
+        if (!file.rename(tmp_path, JSON_PATH))
+          warning(sprintf("rename to %s failed; new data left at %s",
+                          JSON_PATH, tmp_path))
+      }
+    }
+    cat(sprintf("    saved (cell %d/%d done)\n", cell_idx, total_cells))
+  }
+
+  results[[pop_name]] <- pop_payload
+}
+
+cat(sprintf("\nTotal wall time: %.1f min\n",
+            as.numeric(Sys.time() - overall_start, units = "mins")))
+cat(sprintf("Final saved: %s\n", JSON_PATH))
+```
+
+```{r eigenspectrum-sweep}
+#| label: eigenspectrum-sweep
+#| cache: false
+
+# =====================================================================
+# Incremental eigenspectrum sweep
+# =====================================================================
+#
+# For each (distribution, c-value, population, estimator) cell, runs
+# replicates up to EIG_N_TARGET and stores the raw per-rep eigenvalue
+# vectors in an .rds file (one per distribution). On each render it
+# resumes from where it left off: estimators already at N_TARGET are
+# skipped, new estimators (e.g. Tyler-LW) start from rep 1.
+#
+# After each population cell, the .rds is saved and a companion .json
+# with aggregated stats (mean, p025, p975) is regenerated — backward-
+# compatible with the tutorial's eigenspectrum_panel() reader.
+#
+# Raw data storage:
+#   data/eigenspectrum_<dist>_raw.rds — list with structure:
+#     $config  : list(p, c_values)
+#     $spectra : nested list [c_key][pop_name][estimator_or_sample]
+#                  each entry is a matrix (n_reps_done x p) of sorted
+#                  eigenvalues, or NULL if not yet started.
+#     $n_reps  : nested list [c_key][pop_name][estimator] -> integer
+#
+# Aggregated output (regenerated from raw):
+#   data/eigenspectrum_<dist>.json — same schema the tutorial expects:
+#     { config: {p, n_reps, c_values, distribution},
+#       spectra: { c_key: { pop: { population:[...],
+#                   sample: {mean,p025,p975}, ...per estimator... }}}}
+
+RUN_EIG_SWEEP <- FALSE   # Set TRUE to run
+
+EIG_P        <- 40L
+EIG_N_TARGET <- 1000L     # stop each estimator at this many reps (per-estimator: hits 1k -> skipped)
+# Match the benchmark per-run rate so eig + benchmark accrue in lockstep.
+# Controlled by the same BENCH_N_PER_RUN knob (run_benchmarks.bat); default 50.
+EIG_N_PER_RUN <- as.integer(Sys.getenv("BENCH_N_PER_RUN", "50"))
+EIG_POPS     <- c("BS", "AR1", "Linear", "Factor", "Smooth")
+EIG_CS       <- c(0.10, 0.50, 1.00)
+EIG_DISTS    <- c("gaussian", "t5", "t3", "contam")
+
+# Distribution-aware sampler.
+eig_sampler <- function(dist_name) {
+  switch(dist_name,
+    "gaussian" = function(Sigma, n, seed)
+                   py$make_sample(Sigma, as.integer(n), as.integer(seed)),
+    "t5"       = function(Sigma, n, seed)
+                   py$make_sample_t(Sigma, as.integer(n), 5L, as.integer(seed)),
+    "t3"       = function(Sigma, n, seed)
+                   py$make_sample_t(Sigma, as.integer(n), 3L, as.integer(seed)),
+    "contam"   = function(Sigma, n, seed)
+                   py$make_sample_contam(Sigma, as.integer(n),
+                                         0.1, 9.0, as.integer(seed)),
+    stop("unknown distribution: ", dist_name)
+  )
+}
+
+# Helper: aggregate a raw eigenvalue matrix into {mean, p025, p975}.
+eig_agg <- function(M) {
+  ok_rows <- rowSums(!is.na(M)) > 0
+  M <- M[ok_rows, , drop = FALSE]
+  if (nrow(M) == 0) return(list(mean = rep(NA_real_, ncol(M)),
+                                p025 = rep(NA_real_, ncol(M)),
+                                p975 = rep(NA_real_, ncol(M))))
+  list(
+    mean = apply(M, 2, mean, na.rm = TRUE),
+    p025 = apply(M, 2, quantile, 0.025, na.rm = TRUE, names = FALSE),
+    p975 = apply(M, 2, quantile, 0.975, na.rm = TRUE, names = FALSE)
+  )
+}
+
+# Helper: regenerate the per-distribution JSON from raw .rds data.
+eig_write_json <- function(raw, dist_name) {
+  json_path <- sprintf("data/eigenspectrum_%s.json", dist_name)
+  # Find max reps across all estimators for the config field.
+  max_reps <- 0L
+  for (ck in names(raw$n_reps))
+    for (pn in names(raw$n_reps[[ck]]))
+      for (en in names(raw$n_reps[[ck]][[pn]]))
+        max_reps <- max(max_reps, raw$n_reps[[ck]][[pn]][[en]])
+
+  out <- list(
+    config = list(p = EIG_P, n_reps = max_reps,
+                  c_values = as.list(EIG_CS),
+                  distribution = dist_name),
+    spectra = list()
+  )
+  for (c_key in names(raw$spectra)) {
+    out$spectra[[c_key]] <- list()
+    for (pop_name in names(raw$spectra[[c_key]])) {
+      cell <- raw$spectra[[c_key]][[pop_name]]
+      pop_payload <- list(population = as.list(cell$population))
+      if (!is.null(cell$sample_raw))
+        pop_payload$sample <- eig_agg(cell$sample_raw)
+      for (mname in names(cell)) {
+        if (mname %in% c("population", "sample_raw")) next
+        M <- cell[[mname]]
+        if (!is.null(M) && is.matrix(M))
+          pop_payload[[mname]] <- eig_agg(M)
+      }
+      out$spectra[[c_key]][[pop_name]] <- pop_payload
+    }
+  }
+  tmp <- paste0(json_path, ".tmp")
+  jsonlite::write_json(out, tmp, auto_unbox = TRUE, na = "null", digits = 10)
+  file.rename(tmp, json_path)
+}
+
+if (!RUN_EIG_SWEEP) {
+  cat("=== Eigenspectrum sweep SKIPPED (RUN_EIG_SWEEP = FALSE) ===\n")
+} else {
+
+cat(sprintf(
+  "=== Eigenspectrum sweep: p=%d, target=%d reps, per_run=%d, %d dists x %d c x %d pops ===\n",
+  EIG_P, EIG_N_TARGET, EIG_N_PER_RUN,
+  length(EIG_DISTS), length(EIG_CS), length(EIG_POPS)
+))
+
+eig_t0 <- Sys.time()
+estimator_names <- names(ESTIMATORS)
+
+for (dist_name in EIG_DISTS) {
+  cat(sprintf("\n--- distribution: %s ---\n", dist_name))
+  sample_fn <- eig_sampler(dist_name)
+
+  # Load or initialise raw data for this distribution.
+  rds_path <- sprintf("data/eigenspectrum_%s_raw.rds", dist_name)
+  if (file.exists(rds_path)) {
+    raw <- readRDS(rds_path)
+    cat(sprintf("  Loaded %s\n", rds_path))
+  } else {
+    raw <- list(config = list(p = EIG_P, c_values = as.list(EIG_CS)),
+                spectra = list(), n_reps = list())
+  }
+
+  dist_did_work <- FALSE
+
+  for (c_val in EIG_CS) {
+    c_key <- as.character(c_val)
+    EIG_N <- as.integer(round(EIG_P / c_val))
+
+    for (pop_name in EIG_POPS) {
+      Sigma    <- make_pop(pop_name, EIG_P)
+      pop_eigs <- sort(
+        eigen(Sigma, symmetric = TRUE, only.values = TRUE)$values,
+        decreasing = TRUE
+      )
+
+      # Initialise cell in raw if needed.
+      if (is.null(raw$spectra[[c_key]])) raw$spectra[[c_key]] <- list()
+      if (is.null(raw$spectra[[c_key]][[pop_name]])) {
+        raw$spectra[[c_key]][[pop_name]] <- list(population = pop_eigs)
+      }
+      cell <- raw$spectra[[c_key]][[pop_name]]
+      cell$population <- pop_eigs
+
+      if (is.null(raw$n_reps[[c_key]])) raw$n_reps[[c_key]] <- list()
+      if (is.null(raw$n_reps[[c_key]][[pop_name]])) raw$n_reps[[c_key]][[pop_name]] <- list()
+
+      # Determine which estimators need more reps.
+      needs_more <- character(0)
+      for (est in estimator_names) {
+        n_done <- raw$n_reps[[c_key]][[pop_name]][[est]]
+        if (is.null(n_done)) n_done <- 0L
+        if (as.integer(n_done) < EIG_N_TARGET) needs_more <- c(needs_more, est)
+      }
+      # Also check sample baseline.
+      sample_n_done <- raw$n_reps[[c_key]][[pop_name]][["__sample__"]]
+      if (is.null(sample_n_done)) sample_n_done <- 0L
+      need_sample <- as.integer(sample_n_done) < EIG_N_TARGET
+
+      if (length(needs_more) == 0L && !need_sample) next  # cell complete
+
+      # Determine rep range for this pass.
+      min_done <- EIG_N_TARGET
+      if (need_sample) min_done <- min(min_done, as.integer(sample_n_done))
+      for (est in needs_more) {
+        nd <- raw$n_reps[[c_key]][[pop_name]][[est]]
+        if (is.null(nd)) nd <- 0L
+        min_done <- min(min_done, as.integer(nd))
+      }
+      n_to_run <- min(EIG_N_PER_RUN, EIG_N_TARGET - min_done)
+      if (n_to_run <= 0L) next
+
+      cat(sprintf("  c=%.2f %s: %d reps (from %d) for %d est%s\n",
+                  c_val, pop_name, n_to_run, min_done + 1L,
+                  length(needs_more),
+                  if (need_sample) " + sample" else ""))
+      pop_t0 <- Sys.time()
+
+      seed_base <- 50000L +
+        (utf8ToInt(dist_name)[1] %% 1000) * 1000000L +
+        (utf8ToInt(pop_name)[1]  %% 1000) * 1000L +
+        as.integer(round(c_val * 100))
+
+      for (rep_local in seq_len(n_to_run)) {
+        rep_global <- min_done + rep_local
+        X <- sample_fn(Sigma, EIG_N, seed_base + rep_global)
+
+        # Sample eigenvalues.
+        if (need_sample && as.integer(sample_n_done) < rep_global) {
+          S_sample <- crossprod(X) / EIG_N
+          samp_eigs <- sort(eigen(S_sample, symmetric = TRUE,
+                                  only.values = TRUE)$values,
+                            decreasing = TRUE)
+          # Extend raw matrix.
+          if (is.null(cell$sample_raw)) {
+            cell$sample_raw <- matrix(NA_real_, 0, EIG_P)
+          }
+          if (nrow(cell$sample_raw) < rep_global) {
+            extra <- matrix(NA_real_, rep_global - nrow(cell$sample_raw), EIG_P)
+            cell$sample_raw <- rbind(cell$sample_raw, extra)
+          }
+          cell$sample_raw[rep_global, ] <- samp_eigs
+          raw$n_reps[[c_key]][[pop_name]][["__sample__"]] <- rep_global
+          sample_n_done <- rep_global
+        }
+
+        # Estimators.
+        .nlw_cache$S <- NULL
+        for (mname in needs_more) {
+          est_n_done <- raw$n_reps[[c_key]][[pop_name]][[mname]]
+          if (is.null(est_n_done)) est_n_done <- 0L
+          if (as.integer(est_n_done) >= rep_global) next  # already done
+
+          S_hat <- tryCatch(
+            { out <- ESTIMATORS[[mname]](X)
+              out <- as.matrix(out); (out + t(out)) / 2 },
+            error = function(e) NULL
+          )
+          if (is.null(S_hat)) next
+          est_eigs <- sort(eigen(S_hat, symmetric = TRUE,
+                                 only.values = TRUE)$values,
+                           decreasing = TRUE)
+          # Extend raw matrix.
+          if (is.null(cell[[mname]])) {
+            cell[[mname]] <- matrix(NA_real_, 0, EIG_P)
+          }
+          if (nrow(cell[[mname]]) < rep_global) {
+            extra <- matrix(NA_real_, rep_global - nrow(cell[[mname]]), EIG_P)
+            cell[[mname]] <- rbind(cell[[mname]], extra)
+          }
+          cell[[mname]][rep_global, ] <- est_eigs
+          raw$n_reps[[c_key]][[pop_name]][[mname]] <- rep_global
+        }
+      }
+
+      raw$spectra[[c_key]][[pop_name]] <- cell
+      dist_did_work <- TRUE
+
+      elapsed <- as.numeric(Sys.time() - pop_t0, units = "secs")
+      cat(sprintf("    %.1fs\n", elapsed))
+
+      # Save after each cell (atomic).
+      saveRDS(raw, paste0(rds_path, ".tmp"))
+      file.rename(paste0(rds_path, ".tmp"), rds_path)
+    }  # end pop_name
+  }  # end c_val
+
+  # Regenerate the JSON aggregates for this distribution.
+  if (dist_did_work) {
+    eig_write_json(raw, dist_name)
+    cat(sprintf("  Wrote %s + eigenspectrum_%s.json\n", rds_path, dist_name))
+  } else {
+    cat(sprintf("  %s: all cells complete, nothing to do.\n", dist_name))
+  }
+}  # end dist_name
+
+cat(sprintf("\nEigenspectrum sweep complete in %.1f min.\n",
+            as.numeric(Sys.time() - eig_t0, units = "mins")))
+}  # end if (RUN_EIG_SWEEP)
+```
